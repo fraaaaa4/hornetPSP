@@ -1,0 +1,158 @@
+// The polygon writers' arithmetic on the PSP's vector unit, four at a time (vfpu.h says what goes in and comes out). The PC test
+// builds the same in C out of the assembled code (tools/psp/vec2c.py), so only instructions that tool knows, and none in a branch's delay slot.
+.set noreorder
+.set noat
+.text
+.globl dv_points
+.ent dv_points
+// dv_points(const int *in /* camera x y z 1, 16.16 */, int *out /* sx sy code - */, int fours, const float *k)
+// k: 160 -160 16 32; 1 2 4 8; then four of each: left, right, top, bottom of the screen; least x y; past the greatest x; ...y; near
+dv_points:
+ lv.q C700,0($7)
+ lv.q C710,16($7)
+ lv.q C400,32($7)
+ lv.q C410,48($7)
+ lv.q C420,64($7)
+ lv.q C430,80($7)
+ lv.q C500,96($7)
+ lv.q C510,112($7)
+ lv.q C520,128($7)
+ lv.q C530,144($7)
+1:
+ lv.q C000,0($4)
+ lv.q C010,16($4)
+ lv.q C020,32($4)
+ lv.q C030,48($4)
+ vi2f.q C000,C000,16
+ vi2f.q C010,C010,16
+ vi2f.q C020,C020,16
+ vi2f.q C030,C030,16
+ addiu $6,$6,-1
+ addiu $4,$4,64
+ vrcp.q C100,R002
+ vsge.q C600,C530,R002
+ vscl.q C110,C100,S700
+ vscl.q C120,C100,S701
+ vscl.q C600,C600,S702
+ vmul.q C130,R000,C110
+ vmul.q C100,R001,C120
+ vslt.q C200,C130,C400
+ vsge.q C210,C130,C410
+ vslt.q C220,C100,C420
+ vsge.q C230,C100,C430
+ vslt.q C610,C130,C500
+ vsge.q C620,C130,C510
+ vslt.q C630,C100,C500
+ vsge.q C110,C100,C520
+ vdot.q S120,R200,C710
+ vdot.q S121,R201,C710
+ vdot.q S122,R202,C710
+ vdot.q S123,R203,C710
+ vmax.q C610,C610,C620
+ vmax.q C630,C630,C110
+ vf2id.q R300,C130,0
+ vf2id.q R301,C100,0
+ vmax.q C610,C610,C630
+ vadd.q C120,C120,C600
+ vscl.q C610,C610,S703
+ vadd.q C120,C120,C610
+ vf2iz.q R302,C120,0
+ sv.q C300,0($5)
+ sv.q C310,16($5)
+ sv.q C320,32($5)
+ sv.q C330,48($5)
+ bne $6,$0,1b
+ addiu $5,$5,64
+ jr $31
+ nop
+.end dv_points
+
+.globl dv_face
+.ent dv_face
+// dv_face(const void *const *list /* a camera corner (dv_points' in) and a record (big-endian normal), by fours */, float *out, int fours, const float *k)
+// k: the matrix's rows. out: over 0 when the record faces the camera
+dv_face:
+ lv.q C700,0($7)
+ lv.q C710,16($7)
+ lv.q C720,32($7)
+1:
+ lw $8,0($4)
+ lw $9,4($4)
+ lw $10,8($4)
+ lw $11,12($4)
+ lv.q C000,0($8)
+ lv.q C100,0($10)
+ lw $12,0($9)
+ lw $13,4($9)
+ lw $14,8($9)
+ lw $15,0($11)
+ lw $24,4($11)
+ lw $25,8($11)
+ wsbw $12,$12
+ wsbw $13,$13
+ wsbw $14,$14
+ wsbw $15,$15
+ wsbw $24,$24
+ wsbw $25,$25
+ mtv $12,S010
+ mtv $13,S011
+ mtv $14,S012
+ mtv $15,S110
+ mtv $24,S111
+ mtv $25,S112
+ lw $8,16($4)
+ lw $9,20($4)
+ lw $10,24($4)
+ lw $11,28($4)
+ vi2f.t C010,C010,16
+ vi2f.t C110,C110,16
+ vi2f.t C000,C000,16
+ vi2f.t C100,C100,16
+ lv.q C200,0($8)
+ lv.q C300,0($10)
+ vdot.t S020,C700,C010
+ vdot.t S021,C710,C010
+ vdot.t S022,C720,C010
+ vdot.t S120,C700,C110
+ vdot.t S121,C710,C110
+ vdot.t S122,C720,C110
+ lw $12,0($9)
+ lw $13,4($9)
+ lw $14,8($9)
+ lw $15,0($11)
+ lw $24,4($11)
+ lw $25,8($11)
+ vdot.t S500,C020,C000
+ vdot.t S501,C120,C100
+ wsbw $12,$12
+ wsbw $13,$13
+ wsbw $14,$14
+ wsbw $15,$15
+ wsbw $24,$24
+ wsbw $25,$25
+ mtv $12,S210
+ mtv $13,S211
+ mtv $14,S212
+ mtv $15,S310
+ mtv $24,S311
+ mtv $25,S312
+ addiu $6,$6,-1
+ addiu $4,$4,32
+ vi2f.t C210,C210,16
+ vi2f.t C310,C310,16
+ vi2f.t C200,C200,16
+ vi2f.t C300,C300,16
+ vdot.t S220,C700,C210
+ vdot.t S221,C710,C210
+ vdot.t S222,C720,C210
+ vdot.t S320,C700,C310
+ vdot.t S321,C710,C310
+ vdot.t S322,C720,C310
+ vdot.t S502,C220,C200
+ vdot.t S503,C320,C300
+ sv.q C500,0($5)
+ bne $6,$0,1b
+ addiu $5,$5,16
+ jr $31
+ nop
+.end dv_face
