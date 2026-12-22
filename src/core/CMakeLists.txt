@@ -1,0 +1,5 @@
+add_library(spe_core STATIC crash.cpp)
+spe_target(spe_core)
+if(WIN32)
+  target_link_libraries(spe_core PUBLIC dbghelp)
+endif()
