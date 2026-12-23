@@ -27,7 +27,10 @@ endif()
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_SOURCE_DIR}/cmake")
 if(PSP)
-  add_compile_options(-fno-pic -fno-PIC)
+  add_compile_options(-fno-pic -fno-PIC -ffunction-sections -fomit-frame-pointer)
+  # The functions a race runs lie side by side in the order they need each other (tools/psp/code_order.ld: found by trying
+  # placements on a trace of a race): the PSP's instruction cache is 16 KB, and by chance they threw each other out of it.
+  add_link_options(-ffunction-sections -Wl,--section-ordering-file=${CMAKE_SOURCE_DIR}/tools/psp/code_order.ld -Wl,-Map=${CMAKE_BINARY_DIR}/hornet.map)
   enable_language(ASM)  # src/game/vfpu.S
 endif()
 

@@ -67,6 +67,7 @@ void chip_tests() {
     Ram ram;
     for (std::uint32_t i = 0; i < 0x200; i += 2) ram.w16(0x10000 + i, 0x4000);
     Scsp c(ram.b.data());
+    c.set_output_gain(8);
     c.write8(0x401, 0x0F);
 
     // KYONEX keys on the slots with KYONB set that are in release, and keys off those without it.
@@ -607,6 +608,7 @@ void chip_effect_tests() {
     std::vector<std::uint8_t> ram(spe::snd::kSoundRamSize);
     for (std::uint32_t i = 0; i < 0x200; i += 2) ram[0x10000 + i] = 0x40;
     Scsp c(ram.data());
+    c.set_output_gain(8);
     c.write8(0x401, 0x0F);
     program_slot(c, 0, 0x001F, 0x3C1F);
     c.write8(0x16, 0x00);  // no direct send
@@ -635,6 +637,7 @@ void chip_effect_tests() {
 void cdda_tests() {
     std::vector<std::uint8_t> ram(spe::snd::kSoundRamSize);
     Scsp c(ram.data());
+    c.set_output_gain(8);
     c.write8(0x401, 0x0F);           // MVOL 15: x 1
     c.write8(16 * 0x20 + 0x17, 0xFF);  // CD-DA left: level 7, hard left
     c.write8(17 * 0x20 + 0x17, 0xEF);  // CD-DA right: level 7, hard right

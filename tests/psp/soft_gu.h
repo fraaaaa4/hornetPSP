@@ -37,6 +37,7 @@ void crash(const std::string& text) {
 }
 }  // namespace spe::core
 
+u8 g_vram[0x200000];  // the chip's own memory (renderer_psp.cpp writes there)
 namespace soft {
 
 float fb[272][480][3];
@@ -53,6 +54,7 @@ struct {
     int scissor[4];
     bool texture = true, blend = false, modulate = false;
     int format, width, height, stride;
+    bool blocks;  // the dots in blocks of 16 bytes by 8 lines
     const void* dots;
     u16 palette[256];
     u32 colour = 0xffffffff;  // for corners that carry none
@@ -65,7 +67,13 @@ int list_used;
 
 // The colour of a texture's dot, as the PSP's RGBA 5551; the top bit clear: nothing there.
 u16 texel(int u, int v) {
-    const auto* bytes = static_cast<const u8*>(ge.dots);
+    const auto at = std::uint32_t(reinterpret_cast<std::uintptr_t>(ge.dots)) - 0x04000000u;
+    const auto* bytes = at < sizeof g_vram ? g_vram + at : static_cast<const u8*>(ge.dots);
+    if (ge.blocks) {
+        const int bits = ge.format == GU_PSM_T4 ? 4 : 8, x = u * bits / 8;
+        const u8 b = bytes[(v & ~7) * (ge.stride * bits / 8) + (x & ~15) * 8 + (v & 7) * 16 + (x & 15)];
+        return ge.palette[bits == 8 ? b : u & 1 ? b >> 4 : b & 15];
+    }
     if (ge.format == GU_PSM_T4) {
         const u8 two = bytes[v * ge.stride / 2 + u / 2];
         return ge.palette[u & 1 ? two >> 4 : two & 15];
@@ -163,7 +171,7 @@ void sceGuScissor(int x, int y, int w, int h) {
 void sceGuShadeModel(int) {}
 void sceGuTexFunc(int f, int) { soft::ge.modulate = f == GU_TFX_MODULATE; }
 void sceGuBlendFunc(int, int, int, unsigned, unsigned) {}
-void sceGuTexMode(int format, int, int, int) { soft::ge.format = format; }
+void sceGuTexMode(int format, int, int, int blocks) { soft::ge.format = format, soft::ge.blocks = blocks != 0; }
 void sceGuTexImage(int, int w, int h, int stride, const void* dots) {
     soft::ge.width = w, soft::ge.height = h, soft::ge.stride = stride, soft::ge.dots = dots;
 }

@@ -31,14 +31,20 @@ $(O)/gen/registry.inc:
 $(O)/vfpu_c.c: $(S)/game/vfpu.S $(HORNET)/tools/psp/vec2c.py
 	@mkdir -p $(O)
 	$(PSPDEV)/bin/psp-gcc -c -o $(O)/vfpu.o $<
-	PSPDEV=$(PSPDEV) python3 $(HORNET)/tools/psp/vec2c.py $(O)/vfpu.o | sed 's/void dv_\([a-z]*\)_c(/void dv_\1(/' > $@
+	PSPDEV=$(PSPDEV) python3 $(HORNET)/tools/psp/vec2c.py $(O)/vfpu.o | sed 's/void dv_\([a-z_]*\)_c(/void dv_\1(/' > $@
 $(O)/vfpu_c.o: $(O)/vfpu_c.c
 	$(CC) -O2 -fno-pie -c $< -o $@
 
 $(O)/race $(O)/faces $(O)/lists $(O)/buttons: $(O)/%: $(O)/%.o $(OBJ)
 	$(CXX) -no-pie -static -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o $@ $^
 
-check:
+# The pace control alone, against simulated costs.
+build/pace: pace.cpp $(S)/app/pace.h $(S)/app/smooth_time.h
+	@mkdir -p build
+	$(CXX) -std=c++20 -O1 -Wall -I$(S) -o $@ $<
+
+check: build/pace
+	build/pace
 	$(MAKE) VEC=1
 	$(MAKE) VEC=0
 	PSPDEV=$(PSPDEV) python3 check.py build/vec build/int

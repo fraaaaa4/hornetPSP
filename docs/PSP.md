@@ -17,34 +17,42 @@ functions. The rules, the physics and the times stay the original's: an optimisa
 | `src/app/main_psp.cpp` | the start, each field's work, the pace, saves, the numbers on Select |
 | `src/app/pad_map.h`, `input_psp.cpp` | buttons |
 | `src/app/audio_psp.cpp`, `cd_stream.h` | the sound's output; the disc's music, read ahead by a thread |
-| `src/app/far_control.h`, `smooth_time.h` | how far the course is drawn; when 30 pictures a second are possible |
+| `src/app/far_control.h`, `pace.h`, `smooth_time.h` | how far the course is drawn; when 60 and 30 pictures a second are possible |
 | `src/game/vfpu.*` | the vector unit |
 | `src/game/poly_writers.h`, `code_06029` to `code_06032` | the functions that turn models into polygons on the screen |
 | `src/game/smooth.*` | the pictures between two steps of the race |
 | `src/gfx/renderer_psp.cpp` | the picture on the PSP's graphics chip |
-| `src/gfx/fade_tag.h` | how a polygon carries its fading to the renderer |
+| `src/gfx/poly_list.h` | the race's polygons on their way to the renderer |
+| `src/gfx/fade_tag.h` | how a polygon carries its fading in a command of the Saturn's |
+| `tools/psp/code_order.ld` | which functions lie side by side in memory |
 
-`pad_map.h`, `far_control.h`, `smooth_time.h` and `cd_stream.h` use nothing of the PSP's, so a program on a PC can test them.
+`pad_map.h`, `far_control.h`, `pace.h`, `smooth_time.h` and `cd_stream.h` use nothing of the PSP's, so a program on a PC can test them.
 
 ## A field
 
 The Saturn shows 60 fields a second. The machine runs the game until a field ends and calls `on_field` in `main_psp.cpp`. In order:
 
 1. wait for the field's time, if the PSP is early;
-2. show the last finished picture (`psp_present`);
-3. read the buttons, feed the music and the sound;
-4. if the game has made a new list of polygons, draw it (`psp_render_frame`);
-5. set how far the course will be drawn.
+2. read the buttons, feed the music and the sound;
+3. if the game has made a new list of polygons, draw it (`psp_render_frame`);
+4. set how far the course will be drawn.
+
+A finished picture is shown by a thread of its own (`show_thread` in `renderer_psp.cpp`), at the first vertical blank after the
+graphics chip is done with it. There are three buffers: one on show, one waiting, one to draw in. So a main thread that comes a few
+milliseconds late to a field does not show on the screen.
 
 The race steps every third field, 20 times a second. The game writes its scene at `0x0605ad10`: 0x05 is the title, 0x0f to 0x11
 the start and the race, 0x13 the pause.
 
 ### The pace
 
+The race steps 20 times a second. `game/smooth.cpp` draws more pictures than that: the cars and the camera between their last two
+places, a third of the way each at 60. Nothing of the game is stepped more often.
+
 The race must never slow down. When the PSP is late, these give way, in this order:
 
 - **the distance** (`FarControl`): from 320 down to 144 units, at once when the car spins or the view swings;
-- **the 30 pictures a second** (`SmoothTime`), back to the original's 20;
+- **the pictures between two steps** (`Pace`): from 60 a second to a steady 30, at worst to the original's 20 (`SmoothTime`);
 - **pictures** (`psp_want_draw`): up to two in a row are left out. If that happens often, every second one is, steadily (`g_half`).
 
 ## From a model to the screen
@@ -58,20 +66,40 @@ The race must never slow down. When the PSP is late, these give way, in this ord
    converts the texture, `v1_quad` makes a strip of triangles.
 5. **`psp_render_frame`** draws the background layers and `v1_draw` the polygons between them.
 
+That is the original's way, and the code still has it. On the PSP a race takes a shorter one:
+
+- **`poly::g_direct`** (`gfx/poly_list.h`): the writers put their polygons in a list of the port's own, `f_060078dc` sorts it, and a
+  single command (`kMark`), which the Saturn's chip would skip, stands for all of them. `v1_polys` draws them where it meets it. No
+  polygon goes through the Saturn's memory. `v1_quad_fast` does the quads that need one slice, most of them.
+- **Kept models** (`Models` in `code_0602a.cpp`): the models of the course and the cars never change while a scene lasts. At its first
+  use a model is taken apart into pieces of up to 60 corners in the vector unit's own numbers; from then on `dv_mesh` moves, projects
+  and tests a piece in one go. `forget_models` empties the store at each change of scene. Build with `SPE_MODEL_CHECK` defined and
+  every use is compared with the game's data.
+- **Noted calls** (`call_model`, `models_now`): the walk over the course only notes which models it wants; they are drawn together
+  afterwards. The walk and the drawing do not fit the instruction cache together.
+
 The Saturn draws a polygon as lines between its left and right edge, so a texture bends in a way that two triangles cannot show.
 `v1_quad` cuts it into as many slices as it takes to keep every dot within half a dot of its place.
 
-Textures are kept from picture to picture. `v1_stale` asks the memory whether the game has written to one since.
+Textures and palettes are kept from picture to picture. `v1_stale` asks the memory whether the game has written to one since. The
+textures lie in the PSP's video memory, behind the three pictures (`kVideoTex`), in the order the chip reads them (`v1_blocks`): from
+the main memory, line by line, reading them was most of its work in a race. What finds no room there goes to the main memory.
+
+What a list needs for itself, its corners above all, exists twice (`g_v1_side`): the processor builds the next list while the chip still
+draws the last picture.
+
+A layer with a window (the best times that unroll over the demo race) is drawn once in each rectangle the window leaves
+(`nbg_windows`). It goes to the slower way, line by line on the processor, only for flipped cells and for more than 16 colours.
 
 ### Fading in the distance
 
 The game shows far parts of the course all at once. The PSP version draws further, and fades polygons over the last 31 units. The
-writers note the four corners' opacity in `g_fade`, and `fade_put` hides it in words of the command that the Saturn does not read.
+writers give each polygon its four corners' opacity. On the original's way they note it in `g_fade`, and `fade_put` hides it in words of the command that the Saturn does not read.
 
 ## The vector unit
 
-`vfpu.S` holds two loops: `dv_points` projects corners and says which are outside the screen, `dv_face` says which polygons face the
-camera. Before the first use, `trial()` compares them with plain C. If they disagree, `vec::ready()` stays false and the integer code
+`vfpu.S` holds four loops: `dv_points` projects corners and says which are outside the screen, `dv_face` says which polygons face the
+camera, and `dv_mesh` and `dv_mesh_face` do both for the kept models, the way to the camera included. Before the first use, `trial()` compares them with plain C. If they disagree, `vec::ready()` stays false and the integer code
 runs: Select shows `vfpu off`. Keep both ways working.
 
 The game's integer code and the vector unit round differently when a corner lies almost exactly between two dots: about 100 polygons
@@ -85,7 +113,7 @@ It cannot run on a PC, so `tools/psp/vec2c.py` turns the assembled code back int
 
 ## Testing on a PC
 
-`tests/psp/` has four programs that run the real code with made-up data. They need Linux, g++, Python 3
+`tests/psp/` has five programs that run the real code with made-up data. They need Linux, g++, Python 3
 and pspdev, but neither a PSP nor the game.
 
 ```sh
@@ -99,6 +127,7 @@ make check
 | `faces` | every polygon writer with random models, as checksums; `faces all` prints every polygon |
 | `lists seed out.raw` | the renderer with random lists of commands |
 | `buttons` | what the PSP's buttons do, and that Triangle reaches every view |
+| `pace` | the choice between 60, 30 and 20 pictures a second, against made-up costs |
 
 `make check` compares the vector unit with the integer code. It should end with "all right".
 
@@ -131,14 +160,15 @@ One field has 16.7 ms. Set `HORNET_PSP_PROFILE` to 1 in `main_psp.cpp` to write 
 every 30 seconds.
 
 What cost most, and is worth knowing before you start: memory the cache does not hold costs more than arithmetic; `double` is done in
-software (write `1.0f`, not `1.0`); each `sceGuDrawArray` is a system call, which is why `ge_draw` writes the chip's commands itself.
+software (write `1.0f`, not `1.0`); the instruction cache is 16 KB, and functions that work together must not throw each other out
+of it (`code_order.ld` puts them side by side; a function it does not name lands elsewhere, which only costs time); each `sceGuDrawArray` is a system call, which is why `ge_draw` writes the chip's commands itself.
 
 ## Common changes
 
 - **Buttons:** `PadMap::field`. The game has two buttons for the views, one for each direction; the PSP has only Triangle, so
   `view_round` in `code_0600c.cpp` starts again at the end. `tests/psp/buttons.cpp` checks both.
 - **Another choice in the pause:** a flag in `PadMap`, what it does in `on_field`, `save_choice` and `load_choice` for `hornet.cfg`.
-- **The distance:** `kFarMin`, `kFarMax20` in `main_psp.cpp`.
+- **The distance:** `kFarMin`, `kFarMax20` (at 20 and 30 pictures a second) and `kFarMax60` in `main_psp.cpp`.
 - **A function that is not ported yet.** The game has 1078 functions, 773 of them ported. The others are stubs that stop with their
   address. To port one, write it as `void f_0600abcd()` into the `src/game/code_*.cpp` of its address, and the stub goes away by
   itself. `tools/port/sh2dis.py` shows the original's code from your disc; `tools/port/draft.py` explains the rest.

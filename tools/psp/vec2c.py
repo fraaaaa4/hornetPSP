@@ -47,7 +47,7 @@ def g(r):
 
 
 print(
-    "// made by tools/psp/vec2c.py from src/game/vfpu.S\n#include <math.h>\n#include <string.h>\n#include <stdint.h>\ntypedef union { float f; int32_t i; } W;\n#define F(x) (x).f\nstatic inline float fz(float a) { return fabsf(a) < 1.17549435e-38f ? 0 : a; }   // (what is too small counts as nothing there)"
+    "// made by tools/psp/vec2c.py from src/game/vfpu.S\n#include <math.h>\n#include <string.h>\n#include <stdint.h>\ntypedef union { float f; int32_t i; } W;\n#define F(x) (x).f\nstatic inline int32_t sat(float a) { return a != a ? 0x7fffffff : a >= 2147483648.f ? 0x7fffffff : a < -2147483648.f ? (int32_t)0x80000000 : (int32_t)a; }\nstatic inline float fz(float a) { return fabsf(a) < 1.17549435e-38f ? 0 : a; }   // (what is too small counts as nothing there)"
 )
 fn = None
 lines = []
@@ -74,11 +74,21 @@ def one(op, a):
         return "%s = %s + (%s) / 4 * sizeof(void *);" % (g(a[0]), g(a[1]), a[2])  # (its list is of pointers)
     if op == "addiu":
         return "%s = %s + (%s);" % (g(a[0]), g(a[1]), a[2])
+    if op == "addu":
+        return "%s = %s + %s;" % (g(a[0]), g(a[1]), g(a[2]))
     if op == "wsbw":
         return "%s = __builtin_bswap32((uint32_t)%s);" % (g(a[0]), g(a[1]))
     if op == "mtv":
         return "%s.i = (int32_t)%s;" % (elems(a[1])[0], g(a[0]))
-    if op == "lw" and not a[1].endswith("(a0)"):
+    if op == "wsbh":
+        return "%s = (__builtin_bswap32((uint32_t)%s) >> 16 | __builtin_bswap32((uint32_t)%s) << 16) & 0xffffffffu;" % (g(a[0]), g(a[1]), g(a[1]))
+    if op == "srl":
+        return "%s = (uint32_t)%s >> %s;" % (g(a[0]), g(a[1]), a[2])
+    if op == "ins":
+        p, n = int(a[2], 0), int(a[3], 0)
+        k = ((1 << n) - 1) << p
+        return "%s = ((uint32_t)%s & %du) | (((uint32_t)%s << %d) & %du);" % (g(a[0]), g(a[0]), ~k & 0xFFFFFFFF, g(a[1]), p, k)
+    if op == "lw" and (fn_now != "dv_face" or not a[1].endswith("(a0)")):
         o, p = re.fullmatch(r"(-?\d+)\((\w+)\)", a[1]).groups()
         return "%s = *(const uint32_t *)(P(%s) + (%s));" % (g(a[0]), g(p), o)
     if op == "lw":
@@ -133,11 +143,13 @@ def one(op, a):
             "%s.i & 0xffff0000" % x[1],
         ]
     elif b in ("vf2iz", "vf2id"):
-        assert im == 0
-        t = ["(int32_t)%s(F(%s))" % ("truncf" if b == "vf2iz" else "floorf", x[i]) for i in range(n)]
+        t = ["sat(%s(F(%s) * %rf))" % ("truncf" if b == "vf2iz" else "floorf", x[i], 2.0**im) for i in range(n)]
+    elif b == "vi2s":
+        assert n == 1 and len(x) == 2
+        t = ["(int32_t)((uint32_t)%s.i >> 16 | ((uint32_t)%s.i & 0xffff0000u))" % (x[0], x[1])]
     else:
         raise SystemExit("unknown " + op)
-    fld = "i" if b in ("vs2i", "vf2iz", "vf2id") else "f"
+    fld = "i" if b in ("vs2i", "vf2iz", "vf2id", "vi2s") else "f"
     if b in ("vdot", "vdet", "vrcp") and b != "vrcp":
         assert not set(d) & set(x + (y or [])) or True
     return "{ W o[%d]; %s %s }" % (
