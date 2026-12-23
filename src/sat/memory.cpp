@@ -70,8 +70,8 @@ const Memory::Mapping* Memory::find(std::uint32_t phys, std::uint32_t len) {
 std::uint8_t* Memory::host(std::uint32_t a, std::uint32_t len) {
     const Mapping* m = find(physical(a), len);
     if (!m || !m->plain) return nullptr;
-    if (m->plain == vdp2_vram.data() || m->plain == vdp2_cram.data()) {  // (the pointer may be written through: its pages are dirty)
-        for (std::uint32_t o = 0; o < len + 4095; o += 4096) mark_vdp2(a + (o < len ? o : (len ? len - 1 : 0)));
+    if (m->plain == vdp2_vram.data() || m->plain == vdp2_cram.data()) {  // (the pointer may be written through)
+        for (std::uint32_t o = 0; o < len + 1023; o += 1024) mark_vdp2(a + (o < len ? o : (len ? len - 1 : 0)));
     }
     if (m->plain == vdp1_vram.data() && len) {
         const std::uint32_t o = physical(a) - m->base;

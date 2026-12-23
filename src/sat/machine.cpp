@@ -106,11 +106,32 @@ void Machine::vblank_out() {
     const std::uint64_t t_c0 = sceKernelGetSystemTimeWide();
 #endif
     if (latch) {
-        if (display.vram.size() != mem.vdp2_vram.size()) display.vram = mem.vdp2_vram, mem.vdp2_dirty.fill(0), ++display_gen;
-        else
-            for (std::size_t p = 0; p < mem.vdp2_dirty.size(); ++p)
-                if (mem.vdp2_dirty[p]) std::memcpy(&display.vram[p * 4096], &mem.vdp2_vram[p * 4096], 4096), mem.vdp2_dirty[p] = 0, ++display_gen;
-        if (display.cram.size() != mem.vdp2_cram.size() || mem.cram_dirty) display.cram = mem.vdp2_cram, mem.cram_dirty = false, ++display_gen;
+        if (display.vram.size() != mem.vdp2_vram.size()) {
+            display.vram = mem.vdp2_vram, mem.vdp2_dirty.fill(0), ++display_gen;
+            display_page.fill(display_gen);
+        } else {
+            bool any = false;
+            std::uint32_t four;
+            for (std::size_t p = 0; p < mem.vdp2_dirty.size(); ++p) {
+                if (!(p & 3) && (std::memcpy(&four, &mem.vdp2_dirty[p], 4), four == 0)) { p += 3; continue; }
+                if (!mem.vdp2_dirty[p]) continue;
+                mem.vdp2_dirty[p] = 0;
+                // Much of what is written is what was there: only a block that changed is new to the renderer.
+                const auto* from = reinterpret_cast<const std::uint32_t*>(&mem.vdp2_vram[p * 1024]);
+                auto* to = reinterpret_cast<std::uint32_t*>(&display.vram[p * 1024]);
+                std::size_t i = 0;
+                while (i < 256 && from[i] == to[i]) ++i;
+                if (i == 256) continue;
+                if (!any) any = true, ++display_gen;
+                for (; i < 256; ++i)
+                    if (from[i] != to[i]) to[i] = from[i];
+                display_page[p] = display_gen;
+            }
+        }
+        if (mem.cram_dirty || display.cram.size() != mem.vdp2_cram.size()) {
+            mem.cram_dirty = false;
+            if (display.cram != mem.vdp2_cram) display.cram = mem.vdp2_cram, display_cram_gen = ++display_gen;
+        }
     }
 #ifdef __PSP__
     g_psp_copy_us += sceKernelGetSystemTimeWide() - t_c0;

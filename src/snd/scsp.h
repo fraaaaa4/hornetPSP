@@ -52,19 +52,23 @@ public:
     void render(std::int32_t& left, std::int32_t& right, std::int16_t cd_left = 0, std::int16_t cd_right = 0);
     // Only the CD-DA path of render() (EFSDL/EFPAN of slots 16/17 and the master volume): the slots and the DSP are skipped.
     void set_rate_div(int n) { rep_ = n; }  // 1, 2 or 4: render every n-th sample, clocks scaled by n
-    // `n` consecutive samples (n <= kBlock) with no register write between them, slot by slot: the sums of the direct sends
-    // before CD-DA and MVOL. False, with nothing done, when a slot needs the others' samples (FM) or the effects are on:
-    // render() sample by sample then. The state after it is render()'s.
-    static constexpr int kBlock = 256;
-    bool render_block(int n, std::int32_t* sum_l, std::int32_t* sum_r);
-    // The CD-DA direct path's levels, for a block: out = (sum + cd terms) * MVOL as in render().
-    void finish_block(int n, const std::int32_t* sum_l, const std::int32_t* sum_r, const std::int16_t* cd, std::int16_t* out,
-                      int div, int phase, std::int32_t& held_l, std::int32_t& held_r);
+    // A stretch of output at once (at most kBlock samples; `cd`: its CD-DA frames, `out`: where it goes). run_to(f): time goes
+    // on to its sample `f`; run_end(): it is whole. Nothing is worked out until it must be: a slot up to now when one of its
+    // registers changes, the output when its levels do, all the rest at the end. A driver whose timers fire every few samples
+    // and mostly leave the slots alone costs one pass a slot. What comes out is render()'s, sample for sample (at half rate:
+    // see run_slot and output).
+    static constexpr int kBlock = 1024;
+    void run_begin(int frames, const std::int16_t* cd, std::int16_t* out, bool silent);  // silent: CD-DA only
+    void run_to(int f);
+    void run_end();
     void render_cd_only(std::int32_t& left, std::int32_t& right, std::int16_t cd_left, std::int16_t cd_right);
 
     // The effects off: inputs and returns skipped (a dry render, for comparison; CD-DA's direct path stays). On by
     // default.
     void set_effects(bool on) { effects_on_ = on; }
+    // The output stage's gain in 1/8, applied with MVOL: 27 (x 3.375, as measured for this chip in the Touring Car port).
+    // Tests of the chip's own laws set 8 (x 1).
+    void set_output_gain(int eighths) { output_gain_ = eighths; }
     // The program the effect recognised in MPRO (recognised again on the next sample after an MPRO write).
     DspKind dsp_kind() const { return dsp_.kind(); }
 
@@ -116,12 +120,20 @@ private:
         sync_lfo(s);
         active_mask_ |= 1u << s;
         idle_run_[std::size_t(s)] = 0;
+        run_.slot[std::size_t(s)] = run_.n;
     }
     void key_execute();
     void key_on(int s);
     std::int32_t sample_at(int s, std::int64_t index) const;
     std::int32_t stack_read(int s, int t, int offset) const;
-    template <bool Wide> void run_slot(int s, int n, std::uint32_t t0, std::int32_t* sum_l, std::int32_t* sum_r);
+    template <bool Wide> void run_slot(int s, int n, std::uint32_t t0, const std::uint32_t* lfsr, std::int32_t* sum_l, std::int32_t* sum_r);
+    void slot_now(int s);  // brings slot `s` up to now
+    void slots_now() {
+        for (std::uint32_t m = active_mask_; m; m &= m - 1) slot_now(__builtin_ctz(m));
+    }
+    void output_now();  // and the output
+    void output(int n, const std::int32_t* sum_l, const std::int32_t* sum_r, const std::int16_t* cd, std::int16_t* out, int div, int phase);
+    int runs(int f) const { return (f + rep_ - 1) / rep_; }  // the slots' samples in the first `f` of the output
     void eg_clock(Slot& sl, int raw_ks_e, std::uint32_t n);
     void step_eg(int s, int ks, std::uint16_t eg1, std::uint16_t eg2);  // eg1/eg2: the slot's EG1/EG2 register words
     static void mix(std::int32_t x, int level, int pan, std::int32_t& sum_l, std::int32_t& sum_r);
@@ -139,8 +151,20 @@ private:
     Effects dsp_;
     bool mpro_dirty_ = false;
     bool effects_on_ = true;
-    std::array<std::uint32_t, kBlock> lfsr_seq_{};  // render_block: the noise generator after each sample's step
+    // The stretch being made: up to where time has come, the output is made, and each slot is worked out.
+    struct {
+        const std::int16_t* cd = nullptr;
+        std::int16_t* out = nullptr;
+        int f = 0, n = 0, out_f = 0;  // now, in output samples and in the slots'; the output made
+        bool on = false, silent = false;
+        std::array<int, 32> slot{};
+    } run_;
+    std::array<std::int32_t, kBlock> sum_l_{}, sum_r_{};  // the direct sends' sums
+    std::array<std::uint32_t, kBlock> lfsr_seq_{};        // the noise generator after each sample's step
+    std::int32_t held_l_ = 0, held_r_ = 0;                // the slots' last sample (half rate)
+    std::uint32_t fm_mask_ = 0;                           // slots that hear others (MDL 5 and over)
     int rep_ = 1;  // 2: half-rate render (every per-sample clock of a slot runs twice: same pitch and envelope times)
+    int output_gain_ = 27;
 };
 
 }  // namespace spe::snd

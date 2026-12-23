@@ -550,68 +550,25 @@ void Driver::advance(std::uint32_t frames) {
     if (titan_) {
         // Daytona's own driver: the chip renders every frame and the driver's timers count per sample (titan.cpp).
         titan_drv_.bind(ram_, &chip_);
-        // Between two timer ticks no register changes: whole runs at once. A run the chip cannot take (FM, effects) and
-        // every tick's own sample go the old way below.
-        const auto block = [&](std::uint32_t left, std::int16_t* out, int div, int phase, std::int32_t& hl, std::int32_t& hr) -> std::uint32_t {
-            const std::uint32_t n = std::min<std::uint32_t>({left, titan_drv_.quiet(), std::uint32_t(Scsp::kBlock)});
-            if (n < 4) return 0;
-            static std::int32_t sl[Scsp::kBlock], sr[Scsp::kBlock];
-            static std::int16_t cd[2 * Scsp::kBlock];
-            if (div == 0) std::fill_n(sl, n, 0), std::fill_n(sr, n, 0);  // the slots are not rendered
-            else {
-                const std::uint32_t first = phase ? std::uint32_t(div - phase) : 0u;  // the first sample the slots render
-                const int runs = n > first ? int((n - first - 1) / std::uint32_t(div)) + 1 : 0;
-                if (!chip_.render_block(runs, sl, sr)) return 0;
-            }
-            for (std::uint32_t i = 0; i < n; ++i) cdda_next(cd[2 * i], cd[2 * i + 1]);
-            chip_.finish_block(int(n), sl, sr, cd, out, div ? div : 1, phase, hl, hr);
-            titan_drv_.advance(n);
-            return n;
-        };
-        if (g_psp_skip_render) {  // silence in one go; only the driver's per-sample timers run
-            // chip (SFX/DSP) not rendered, but the CD-DA music is still mixed straight to the output
-            const std::size_t o0 = out_.size();
-            out_.resize(o0 + std::size_t(frames) * 2);  // (written by index: no push_back checks per sample)
-            std::int32_t h0 = 0, h1 = 0;
-            for (std::uint32_t f = 0; f < frames; ++f) {
-                f += block(frames - f, &out_[o0 + 2 * f], 0, 0, h0, h1);
-                if (f >= frames) break;
-                std::int16_t cl, cr;
-                cdda_next(cl, cr);
-                std::int32_t l = 0, r = 0;
-                chip_.render_cd_only(l, r, cl, cr);  // same level and pan as the full render: no jump in the music
-                out_[o0 + 2 * f] = std::int16_t(l);
-                out_[o0 + 2 * f + 1] = std::int16_t(r);
-                titan_drv_.sample();
-            }
-        } else {
+        // The driver's timers count per sample and it acts after the sample a tick falls on (Scsp::run_to).
         const std::size_t o0 = out_.size();
         out_.resize(o0 + std::size_t(frames) * 2);
-        const int div = g_psp_rate_div;
-        chip_.set_rate_div(div);
-        std::int32_t hl = 0, hr = 0;  // held SFX part (full render minus CD-DA) in half-rate mode
-        for (std::uint32_t f = 0; f < frames; ++f) {
-            f += block(frames - f, &out_[o0 + 2 * f], div, int(f % std::uint32_t(div)), hl, hr);
-            if (f >= frames) break;
-            std::int32_t l = 0, r = 0;
-            std::int16_t cl, cr;
-            cdda_next(cl, cr);
-            if (div > 1 && f % std::uint32_t(div)) {
-                chip_.render_cd_only(l, r, cl, cr);  // music at full rate; the SFX sample of the previous frame is held
-                l = std::clamp<std::int32_t>(l + hl, -32768, 32767);
-                r = std::clamp<std::int32_t>(r + hr, -32768, 32767);
-            } else {
-                chip_.render(l, r, cl, cr);
-                if (div > 1) {
-                    std::int32_t cl2, cr2;
-                    chip_.render_cd_only(cl2, cr2, cl, cr);
-                    hl = l - cl2, hr = r - cr2;
-                }
+        chip_.set_rate_div(std::max(1, g_psp_rate_div));
+        static std::int16_t cd[2 * Scsp::kBlock];
+        for (std::uint32_t from = 0; from < frames;) {
+            const std::uint32_t whole = std::min<std::uint32_t>(frames - from, std::uint32_t(Scsp::kBlock));
+            cdda_take(cd, whole);
+            // g_psp_skip_render: the slots are silent, the CD-DA music and the driver's timers go on.
+            chip_.run_begin(int(whole), cd, &out_[o0 + 2 * from], g_psp_skip_render);
+            for (std::uint32_t f = 0; f < whole;) {
+                const std::uint32_t quiet = titan_drv_.quiet(), n = quiet < whole - f ? quiet + 1 : whole - f;
+                chip_.run_to(int(f + n));
+                if (quiet < n) titan_drv_.advance(quiet), titan_drv_.sample();
+                else titan_drv_.advance(n);
+                f += n;
             }
-            out_[o0 + 2 * f] = std::int16_t(l);
-            out_[o0 + 2 * f + 1] = std::int16_t(r);
-            titan_drv_.sample();
-        }
+            chip_.run_end();
+            from += whole;
         }
     } else if (!running_) {
         // The sound CPU is off: the chip is reset (no CD-DA level either); the CD-DA queued for this time passes.

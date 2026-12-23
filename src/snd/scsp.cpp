@@ -47,6 +47,7 @@ int plfo_wave(int ws, int p, int noise) {
 }  // namespace
 
 void Scsp::reset() {
+    output_now();  // (inside a run: what has played so far)
     regs_ = {};
     slots_ = {};
     stack_ = {};
@@ -58,6 +59,7 @@ void Scsp::reset() {
     lfo_t_.fill(0);
     idle_run_.fill(0);
     noise_hist_.fill(0);
+    fm_mask_ = 0;
 }
 
 void Scsp::sync_lfo(int s) {
@@ -86,6 +88,14 @@ void Scsp::sync_lfo(int s) {
 
 void Scsp::write8(std::uint32_t a, std::uint8_t v) {
     if (a >= kRegs) return;
+    if (run_.on && regs_[a] != v) {  // what plays now was made with what was there
+        if (a < 0x400) {
+            if ((a & 0x1f) == 0x17 && a >= 0x200 && a < 0x240) output_now();  // (the CD-DA inputs' sends)
+            else if (active_mask_ >> (a >> 5) & 1u) slot_now(int(a >> 5));
+        } else if (a == 0x401) {
+            output_now();
+        }
+    }
     if (a < 0x400) wake(int(a >> 5));
     else if (a >= 0x700 && a < 0x7c0) dsp_.invalidate();
     if (a < 0x400 && (a & 0x1f) == 0) {
@@ -95,6 +105,7 @@ void Scsp::write8(std::uint32_t a, std::uint8_t v) {
     }
     if (a >= 0x800 && a < 0xC00 && regs_[a] != v) mpro_dirty_ = true;
     regs_[a] = v;
+    if (a < 0x400 && (a & 0x1e) == kFm) fm_mask_ = (fm_mask_ & ~(1u << (a >> 5))) | std::uint32_t((reg(int(a >> 5), kFm) >> 12) >= 5) << (a >> 5);
 }
 
 void Scsp::write16(std::uint32_t a, std::uint16_t v) {
@@ -113,11 +124,12 @@ void Scsp::key_execute() {
         const bool kb = (regs_[std::size_t(s) * 0x20] & 0x08) != 0;
         Slot& sl = slots_[std::size_t(s)];
         if (kb && sl.eg == Eg::release) key_on(s);
-        else if (!kb && sl.eg != Eg::release) sl.eg = Eg::release;
+        else if (!kb && sl.eg != Eg::release) slot_now(s), sl.eg = Eg::release;
     }
 }
 
 void Scsp::key_on(int s) {
+    slot_now(s);
     wake(s);
     Slot& sl = slots_[std::size_t(s)];
     sl.pos = 0;
@@ -445,9 +457,9 @@ void Scsp::render(std::int32_t& left, std::int32_t& right, std::int16_t cd_left,
             lfo_t_[std::size_t(__builtin_ctz(d))] = t_ + 1;  // their LFO ran through this sample
     }
     ++t_;
-    const std::int64_t mv = kMvol[regs_[0x401] & 0x0f];
-    left = std::int32_t(std::clamp<std::int64_t>((sum_l * mv) >> 8, -32768, 32767));
-    right = std::int32_t(std::clamp<std::int64_t>((sum_r * mv) >> 8, -32768, 32767));
+    const std::int64_t mv = std::int64_t(kMvol[regs_[0x401] & 0x0f]) * output_gain_;
+    left = std::int32_t(std::clamp<std::int64_t>((sum_l * mv) >> 11, -32768, 32767));
+    right = std::int32_t(std::clamp<std::int64_t>((sum_r * mv) >> 11, -32768, 32767));
 }
 
 // The clocks of step_eg: `n` of them at rate index `e`.
@@ -466,10 +478,111 @@ void Scsp::eg_clock(Slot& sl, int e, std::uint32_t n) {
     if (sl.level == 0) sl.eg = Eg::decay1;
 }
 
+// A stretch of a slot whose level stays and which meets neither end of its wave: `m` samples added to the sums, the last
+// two kept for the sound stack.
+struct Voice {
+    const std::uint8_t* ram;
+    std::uint32_t sa;
+    std::int32_t p, step;     // the place (14 fraction bits) and its step
+    std::int32_t scale, down; // the level: x scale >> down
+    int send, pan;            // shift of the direct send (-1: none), and its pan
+};
+template <int Kind>  // 0 8-bit, 1 16-bit on even places inside sound RAM, 2 any 16-bit
+static void play(const Voice& v, int m, std::int32_t* __restrict l, std::int32_t* __restrict r, std::int32_t* last) {
+    const std::uint8_t* const ram = v.ram;
+    const std::uint32_t sa = v.sa;
+    const std::int32_t step = v.step, scale = v.scale, down = v.down;
+    std::int32_t p = v.p, before = last[0], out = last[1];
+    const auto next = [&]() __attribute__((always_inline)) {
+        const std::uint32_t a = std::uint32_t(p) >> 14;
+        std::int32_t s0, s1;
+        if constexpr (Kind == 0) {
+            s0 = std::int8_t(ram[(sa + a) & 0x7ffff]) << 8, s1 = std::int8_t(ram[(sa + a + 1) & 0x7ffff]) << 8;
+        } else if constexpr (Kind == 1) {
+            const std::uint8_t* const w = ram + sa + 2 * a;
+            std::uint16_t w0, w1;
+            std::memcpy(&w0, __builtin_assume_aligned(w, 2), 2), std::memcpy(&w1, __builtin_assume_aligned(w + 2, 2), 2);
+            s0 = std::int16_t(__builtin_bswap16(w0)), s1 = std::int16_t(__builtin_bswap16(w1));
+        } else {
+            const std::uint32_t p0 = (sa + 2 * a) & 0x7fffe, p1 = (sa + 2 * a + 2) & 0x7fffe;
+            s0 = std::int16_t(std::uint16_t(ram[p0] << 8 | ram[p0 + 1])), s1 = std::int16_t(std::uint16_t(ram[p1] << 8 | ram[p1 + 1]));
+        }
+        before = out;
+        out = (((s0 << 6) + (s1 - s0) * ((p >> 8) & 63)) >> 6) * scale >> down;
+        p += step;
+    };
+    const int send = v.send;
+    if (v.pan == 0 && send >= 0) {
+        for (int k = 0; k < m; ++k) {
+            next();
+            const std::int32_t d = out >> send;
+            l[k] += d, r[k] += d;
+        }
+    } else if (send < 0) {
+        for (int k = 0; k < m; ++k) next();
+    } else {
+        const int n = v.pan & 0x0f, shift = n >> 1;
+        const bool odd = n & 1 && n != 0x0f, none = n == 0x0f;
+        if (v.pan & 0x10) std::swap(l, r);  // (the side that is turned down in `l`)
+        for (int k = 0; k < m; ++k) {
+            next();
+            const std::int32_t d = out >> send;
+            std::int32_t a = none ? 0 : d >> shift;
+            if (odd) a = a * 3 / 4;
+            l[k] += a, r[k] += d;
+        }
+    }
+    last[0] = before, last[1] = out;
+}
+
+// The same at half rate (a race on the PSP), where the last bit is not asked for: level, send and pan in one gain a side.
+template <int Kind>  // 0 8-bit, 1 16-bit on even places; both inside sound RAM
+static void play_half(const Voice& v, int m, std::int32_t* __restrict l, std::int32_t* __restrict r) {
+    const int n = v.pan & 0x0f, down = v.down - 7 + v.send;
+    if (v.send < 0 || down >= 15) return;
+    const std::int32_t loud = v.scale << 8 >> down;  // 32768 = 1
+    if (loud < 6) return;                           // (under 6 of 32768: nothing to hear)
+    std::int32_t soft = n == 0x0f ? 0 : loud >> (n >> 1);
+    if ((n & 1) && n != 0x0f) soft = soft * 3 >> 2;
+    if (v.pan & 0x10) std::swap(l, r);  // (the side that is turned down in `l`)
+    const std::int32_t step = v.step;
+    std::uint32_t p = std::uint32_t(v.p);
+    const auto next = [&]() __attribute__((always_inline)) {
+        std::int32_t s0, s1;
+        const std::int32_t f = std::int32_t(p >> 8 & 63u);
+        if constexpr (Kind == 0) {
+            const std::uint8_t* const w = v.ram + v.sa + (p >> 14);
+            s0 = std::int8_t(w[0]), s1 = std::int8_t(w[1]);
+            p += std::uint32_t(step);
+            return ((s0 << 6) + (s1 - s0) * f) << 2;
+        } else {
+            const std::uint8_t* const w = v.ram + v.sa + 2 * (p >> 14);
+            std::uint16_t w0, w1;
+            std::memcpy(&w0, __builtin_assume_aligned(w, 2), 2), std::memcpy(&w1, __builtin_assume_aligned(w + 2, 2), 2);
+            s0 = std::int16_t(__builtin_bswap16(w0)), s1 = std::int16_t(__builtin_bswap16(w1));
+            p += std::uint32_t(step);
+            return s0 + ((s1 - s0) * f >> 6);
+        }
+    };
+    if (soft == loud) {
+        for (int k = 0; k < m; ++k) {
+            const std::int32_t d = next() * loud >> 15;
+            l[k] += d, r[k] += d;
+        }
+    } else if (soft == 0) {
+        for (int k = 0; k < m; ++k) r[k] += next() * loud >> 15;
+    } else {
+        for (int k = 0; k < m; ++k) {
+            const std::int32_t s = next();
+            l[k] += s * soft >> 15, r[k] += s * loud >> 15;
+        }
+    }
+}
+
 // One slot over a block: render()'s slot loop with everything the registers fix decoded once. Wide: the play position
 // in 64 bits (loops shorter than a step can carry it past 32).
 template <bool Wide>
-void Scsp::run_slot(int s, int n, std::uint32_t t0, std::int32_t* sum_l, std::int32_t* sum_r) {
+void Scsp::run_slot(int s, int n, std::uint32_t t0, const std::uint32_t* lfsr, std::int32_t* sum_l, std::int32_t* sum_r) {
     using Pos = std::conditional_t<Wide, std::int64_t, std::int32_t>;
     Slot sl = slots_[std::size_t(s)];
     const std::uint16_t tl_reg = reg(s, kTl), lfo = reg(s, kLfo), pitch = reg(s, kPitch), eg1 = reg(s, kEg1),
@@ -498,36 +611,81 @@ void Scsp::run_slot(int s, int n, std::uint32_t t0, std::int32_t* sum_l, std::in
     const std::int32_t step0 = ((fns1 << (oct + 8)) >> 4) * rep_;
     const Pos top = Pos(lea) << 14, bottom = Pos(lsa) << 14;
     const int tl4 = (tl_reg & 0xff) * 4, disdl = send >> 13, pan = (send >> 8) & 0x1f;
-    // LFO: stepped per sample only when the slot hears it (or the render is thinned); else brought up to date at the
-    // end.
-    const bool lfo_live = plfos || alfos || rep_ != 1;
+    // LFO: stepped per sample only when the slot hears it; else brought up to date at the end.
+    const bool lfo_live = plfos || alfos;
     const int f = (lfo >> 10) & 0x1f;
     const std::uint32_t P = std::uint32_t((((8 - (f & 3)) * 128) >> (f >> 2)) - 4);
     const std::uint8_t* const ram = ram_;
     std::uint8_t idle = idle_run_[std::size_t(s)];
     int done = n;
     bool dropped = false;
+    const auto lfo_go = [&](std::uint32_t steps, int at) __attribute__((always_inline)) {  // `steps` samples of the chip, the last heard at `at`
+        if (sl.lfo_count >= steps) {
+            sl.lfo_count = std::uint16_t(sl.lfo_count - steps);
+            return;
+        }
+        std::uint32_t rem = steps - (sl.lfo_count + 1u), more = 0;
+        while (rem > P) rem -= P + 1, ++more;
+        sl.lfo_phase = std::uint8_t(sl.lfo_phase + 1 + more);
+        sl.lfo_count = std::uint16_t(P - rem);
+        sl.lfo_noise = std::uint8_t(lfsr[std::size_t(at)] >> 3);
+    };
+    const auto pitch_step = [&]() -> std::int32_t {
+        if (!plfos) return step0;
+        const int term = fns1 + (((plfo_wave(pws, sl.lfo_phase, sl.lfo_noise) >> (7 - plfos)) * fns1) >> 10);
+        return ((std::max(term, 0) << (oct + 8)) >> 4) * rep_;
+    };
+    const auto tremolo = [&]() -> int { return alfos ? alfo_wave(aws, sl.lfo_phase, sl.lfo_noise) >> (7 - alfos) : 0; };
+    // Most of what plays: a forward wave with nothing that moves by the sample but its place and, now and
+    // then, its level and the LFO.
+    const bool plain = !Wide && ssctl == 0 && xr == 0 && !sdir && step0 > 0;
+    const int send_shift = 7 - disdl;
     for (int i = 0; i < n; ++i) {
-        const std::uint32_t t = t0 + std::uint32_t(i);
-        std::int16_t* const stack_slot = &stack_[std::size_t((t & 1) * 32 + std::uint32_t(s))];
         if (lfo_live) {
-            if (lfo & 0x8000) {
-                sl.lfo_phase = 0, sl.lfo_count = 0;
-            } else if (rep_ == 1) {
-                if (sl.lfo_count == 0)
-                    sl.lfo_count = std::uint16_t(P), ++sl.lfo_phase,
-                    sl.lfo_noise = std::uint8_t(lfsr_seq_[std::size_t(i)] >> 3);
-                else --sl.lfo_count;
-            } else if (sl.lfo_count >= std::uint32_t(rep_)) {
-                sl.lfo_count = std::uint16_t(sl.lfo_count - rep_);
-            } else {
-                const std::uint32_t period = P + 1, rem = std::uint32_t(rep_) - (sl.lfo_count + 1u),
-                                    more = rem / period;
-                sl.lfo_phase = std::uint8_t(sl.lfo_phase + 1 + more);
-                sl.lfo_count = std::uint16_t(P - rem % period);
-                sl.lfo_noise = std::uint8_t(lfsr_seq_[std::size_t(i)] >> 3);
+            if (lfo & 0x8000) sl.lfo_phase = 0, sl.lfo_count = 0;
+            else lfo_go(std::uint32_t(rep_), i);
+        }
+        if (plain && !sl.ended && !sl.backward && sl.level < 0x3c0 && !(sl.eg == Eg::attack && (lpslnk || eghold))) {
+            // As many samples as the level stays the same and the place stays short of the wave's last point.
+            if (sl.eg == Eg::decay1 && (sl.level >> 5) == dl) sl.eg = Eg::decay2;
+            const std::uint32_t inc = incs[int(sl.eg)];
+            int m = n - i;
+            // Up to the LFO's next step; at half rate (a race) in stretches of 8 samples, a few of its 256 steps at once.
+            if (lfo_live && !(lfo & 0x8000)) m = std::min(m, rep_ == 1 ? 1 + int(sl.lfo_count) : 8);
+            const std::int32_t step1 = pitch_step();
+            if (inc && sl.eg_acc + inc * std::uint32_t(m) >= 0x8000) m = int((0x7fff - sl.eg_acc) / inc);
+            std::int32_t p = std::int32_t(sl.pos << 14 | sl.frac);
+            const std::int32_t end = std::int32_t(top);
+            if (m > 1 && p < end && (std::int64_t(p) + std::int64_t(step1) * (m - 1)) >= end) m = (end - p + step1 - 1) / step1;
+            if (m > 1 && step1 > 0x3fff && std::int64_t(p) + std::int64_t(step1) * m > std::int64_t(end) + 0x3fff) m = (end + 0x3fff - p) / step1;
+            if (m > 1 && p < end && step1 > 0) {
+                const int att = std::min(int(sl.level) + tl4 + tremolo(), 0x3ff), scale = 127 - (att & 63), down = 7 + (att >> 6);
+                const bool inside = sa + 2 * std::uint32_t(lea) + 2 <= 0x80000;
+                std::int32_t last[2] = {0, 0};
+                std::int32_t *l = sum_l + i, *r = sum_r + i;
+                const Voice v{ram, sa, p, step1, scale, down, disdl ? send_shift : -1, pan};
+                const bool half = rep_ != 1 && inside;  // (`last` stays 0: only slots that hear others read the stack)
+                if (half && pcm8) play_half<0>(v, m, l, r);
+                else if (half && !(sa & 1)) play_half<1>(v, m, l, r);
+                else if (pcm8) play<0>(v, m, l, r, last);
+                else if (inside && !(sa & 1)) play<1>(v, m, l, r, last);
+                else play<2>(v, m, l, r, last);
+                p += step1 * m;
+                if (lfo_live && !(lfo & 0x8000)) lfo_go(std::uint32_t((m - 1) * rep_), i + m - 1);
+                if (!stwinh) {
+                    const std::uint32_t t = t0 + std::uint32_t(i + m - 1);
+                    stack_[std::size_t((t & 1) * 32 + std::uint32_t(s))] = std::int16_t(std::clamp<std::int32_t>(last[1], -32768, 32767));
+                    stack_[std::size_t(((t ^ 1) & 1) * 32 + std::uint32_t(s))] = std::int16_t(std::clamp<std::int32_t>(last[0], -32768, 32767));
+                }
+                sl.eg_acc += inc * std::uint32_t(m);
+                sl.pos = std::uint32_t(p) >> 14, sl.frac = std::uint32_t(p) & 0x3fff;
+                idle = 0;
+                i += m - 1;
+                continue;
             }
         }
+        const std::uint32_t t = t0 + std::uint32_t(i);
+        std::int16_t* const stack_slot = &stack_[std::size_t((t & 1) * 32 + std::uint32_t(s))];
         if (sl.eg == Eg::release && sl.level >= 0x3c0 && !sdir) {
             if (!stwinh) *stack_slot = 0;
             if (idle < 255) ++idle;
@@ -553,7 +711,7 @@ void Scsp::run_slot(int s, int n, std::uint32_t t0, std::int32_t* sum_l, std::in
             if (!silent && ssctl <= 1) {
                 if (ssctl == 1) {
                     smp = std::int16_t(
-                        std::uint16_t((lfsr_seq_[std::size_t(i)] & 0xff) << 8));  // (both points: the same value)
+                        std::uint16_t((lfsr[std::size_t(i)] & 0xff) << 8));  // (both points: the same value)
                 } else {
                     const std::uint32_t a = sl.pos;
                     std::uint32_t b = a + 1;
@@ -572,11 +730,7 @@ void Scsp::run_slot(int s, int n, std::uint32_t t0, std::int32_t* sum_l, std::in
                     smp = (s0 * (64 - fr) + s1 * fr) >> 6;
                 }
             }
-            std::int32_t step = step0;
-            if (plfos) {
-                const int term = fns1 + (((plfo_wave(pws, sl.lfo_phase, sl.lfo_noise) >> (7 - plfos)) * fns1) >> 10);
-                step = ((std::max(term, 0) << (oct + 8)) >> 4) * rep_;
-            }
+            const std::int32_t step = pitch_step();
             Pos p = (Pos(sl.pos) << 14 | Pos(sl.frac)) + (sl.backward ? -step : step);
             if (!sl.backward && p > top + 0x3fff) {
                 switch (lpctl) {
@@ -603,10 +757,7 @@ void Scsp::run_slot(int s, int n, std::uint32_t t0, std::int32_t* sum_l, std::in
             if (sl.level >= 0x3c0) {
                 out = 0;
             } else {
-                int att = (sl.eg == Eg::attack && eghold) ? 0 : sl.level;
-                att += tl4;
-                if (alfos) att += alfo_wave(aws, sl.lfo_phase, sl.lfo_noise) >> (7 - alfos);
-                att = std::min(att, 0x3ff);
+                const int att = std::min(((sl.eg == Eg::attack && eghold) ? 0 : int(sl.level)) + tl4 + tremolo(), 0x3ff);
                 out = (smp * (127 - (att & 63))) >> (7 + (att >> 6));
             }
         }
@@ -615,73 +766,133 @@ void Scsp::run_slot(int s, int n, std::uint32_t t0, std::int32_t* sum_l, std::in
     }
     idle_run_[std::size_t(s)] = idle;
     slots_[std::size_t(s)] = sl;
-    if (!lfo_live) {
+    if (!lfo_live && rep_ == 1) {
         lfo_t_[std::size_t(s)] = t0;
         t_ = t0 + std::uint32_t(done);
         sync_lfo(s);
+    } else if (!lfo_live && done > 0) {  // the same steps in one go (rep_ of them a sample)
+        Slot& o = slots_[std::size_t(s)];
+        const std::uint32_t steps = std::uint32_t(done * rep_);
+        if (lfo & 0x8000) {
+            o.lfo_phase = 0, o.lfo_count = 0;
+        } else if (o.lfo_count >= steps) {
+            o.lfo_count = std::uint16_t(o.lfo_count - steps);
+        } else {
+            const std::uint32_t period = P + 1, first = o.lfo_count + 1u, rem = steps - first, more = rem / period;
+            o.lfo_phase = std::uint8_t(o.lfo_phase + 1 + more);
+            o.lfo_count = std::uint16_t(P - rem % period);
+            o.lfo_noise = std::uint8_t(lfsr[std::size_t((first + more * period - 1) / std::uint32_t(rep_))] >> 3);
+        }
     }
     if (dropped) active_mask_ &= ~(1u << s), lfo_t_[std::size_t(s)] = t0 + std::uint32_t(done);
 }
 
-bool Scsp::render_block(int n, std::int32_t* sum_l, std::int32_t* sum_r) {
-    if (effects_on_) return false;
-    for (std::uint32_t m = active_mask_; m; m &= m - 1)
-        if ((reg(__builtin_ctz(m), kFm) >> 12) >= 5) return false;
-    const std::uint32_t t0 = t_;
-    for (int i = 0; i < n; ++i) {
-        lfsr_ = (lfsr_ >> 1) | (((lfsr_ ^ (lfsr_ >> 5)) & 1) << 16);
-        lfsr_seq_[std::size_t(i)] = lfsr_;
-        noise_hist_[(t0 + std::uint32_t(i)) & 1023] = std::uint8_t(lfsr_ >> 3);
-        sum_l[i] = sum_r[i] = 0;
-    }
-    for (std::uint32_t m = active_mask_; m; m &= m - 1) {
-        const int s = __builtin_ctz(m);
-        // 32-bit positions hold while a loop is at least one (largest) step long and the position is about in range.
-        const int oct = signed_oct(reg(s, kPitch));
-        const std::int64_t most = std::int64_t((4095 << (oct + 8)) >> 4) * rep_;
-        const std::int64_t len = (std::int64_t(reg(s, kLea)) - reg(s, kLsa)) << 14;
-        const Slot& sl = slots_[std::size_t(s)];
-        const bool narrow =
-            sl.pos < 0x12000 && ((reg(s, kR0) >> 5 & 3) == 0 && !sl.backward ? true : len > 0 && len >= most);
-        if (narrow) run_slot<false>(s, n, t0, sum_l, sum_r);
-        else run_slot<true>(s, n, t0, sum_l, sum_r);
-    }
-    t_ = t0 + std::uint32_t(n);
-    if (mpro_dirty_) mpro_dirty_ = false, dsp_.load(regs_.data());
-    return true;
+void Scsp::run_begin(int frames, const std::int16_t* cd, std::int16_t* out, bool silent) {
+    run_.cd = cd, run_.out = out, run_.f = run_.n = run_.out_f = 0, run_.on = true, run_.silent = silent;
+    run_.slot.fill(0);
+    const std::size_t n = std::size_t(runs(frames));
+    std::fill_n(sum_l_.data(), n, 0), std::fill_n(sum_r_.data(), n, 0);
 }
 
-void Scsp::finish_block(int n, const std::int32_t* sum_l, const std::int32_t* sum_r, const std::int16_t* cd,
-                        std::int16_t* out, int div, int phase, std::int32_t& held_l, std::int32_t& held_r) {
-    if (n <= 0) return;
-    const std::uint8_t a = regs_[16 * 0x20 + 0x17], b = regs_[17 * 0x20 + 0x17];
-    const std::int32_t mv = kMvol[regs_[0x401] & 0x0f];
-    const auto gain =
-        [mv](std::int32_t v) -> std::int32_t {  // clamp((v * mv) >> 8): clamped first, the product stays in 32 bits
-        if (mv == 0) return 0;
-        const std::int32_t lim = (32768 * 256) / mv + 1;
-        return std::clamp<std::int32_t>((std::clamp(v, -lim, lim) * mv) >> 8, -32768, 32767);
-    };
-    int k = 0;  // the next slot sum
-    for (int i = 0; i < n; ++i) {
-        std::int32_t l = 0, r = 0;
-        if (a >> 5) mix(cd[2 * i], a >> 5, a & 0x1f, l, r);
-        if (b >> 5) mix(cd[2 * i + 1], b >> 5, b & 0x1f, l, r);
-        if (div == 1) {
-            out[2 * i] = std::int16_t(gain(l + sum_l[i])), out[2 * i + 1] = std::int16_t(gain(r + sum_r[i]));
-            continue;
+void Scsp::run_to(int f) {
+    if (f <= run_.f) return;
+    if (!run_.silent && (effects_on_ || (fm_mask_ & active_mask_))) {  // slots that hear each other: sample by sample
+        output_now();
+        run_.on = false;
+        for (int i = run_.f; i < f; ++i) {
+            const std::int16_t cl = run_.cd[2 * i], cr = run_.cd[2 * i + 1];
+            std::int32_t l = 0, r = 0, c0 = 0, c1 = 0;
+            if (i % rep_ == 0) {
+                render(l, r, cl, cr);
+                if (rep_ > 1) render_cd_only(c0, c1, cl, cr);
+                held_l_ = l - c0, held_r_ = r - c1;
+            } else {
+                render_cd_only(l, r, cl, cr);
+                l = std::clamp<std::int32_t>(l + held_l_, -32768, 32767), r = std::clamp<std::int32_t>(r + held_r_, -32768, 32767);
+            }
+            run_.out[2 * i] = std::int16_t(l), run_.out[2 * i + 1] = std::int16_t(r);
         }
-        const std::int32_t cl = gain(l), cr = gain(r);
-        if (phase == 0) {
-            const std::int32_t fl = gain(l + sum_l[k]), fr = gain(r + sum_r[k]);
-            ++k, held_l = fl - cl, held_r = fr - cr;
-            out[2 * i] = std::int16_t(fl), out[2 * i + 1] = std::int16_t(fr);
-        } else {
-            out[2 * i] = std::int16_t(std::clamp<std::int32_t>(cl + held_l, -32768, 32767));
-            out[2 * i + 1] = std::int16_t(std::clamp<std::int32_t>(cr + held_r, -32768, 32767));
-        }
-        if (++phase == div) phase = 0;
+        run_.on = true;
+        run_.f = run_.out_f = f, run_.n = runs(f), run_.slot.fill(run_.n);
+        return;
     }
+    const int n = run_.silent ? run_.n : runs(f);
+    for (int i = run_.n; i < n; ++i, ++t_) {
+        lfsr_ = (lfsr_ >> 1) | (((lfsr_ ^ (lfsr_ >> 5)) & 1) << 16);
+        lfsr_seq_[std::size_t(i)] = lfsr_;
+        noise_hist_[t_ & 1023] = std::uint8_t(lfsr_ >> 3);
+    }
+    run_.f = f, run_.n = n;
+}
+
+void Scsp::run_end() {
+    output_now();
+    run_.on = false;
+}
+
+void Scsp::slot_now(int s) {
+    if (!run_.on) return;
+    const int from = run_.slot[std::size_t(s)], n = run_.n - from;
+    run_.slot[std::size_t(s)] = run_.n;
+    if (n <= 0 || !(active_mask_ >> s & 1u)) return;
+    // 32-bit positions hold while a loop is at least one (largest) step long and the position is about in range.
+    const int oct = signed_oct(reg(s, kPitch));
+    const std::int64_t most = std::int64_t((4095 << (oct + 8)) >> 4) * rep_;
+    const std::int64_t len = (std::int64_t(reg(s, kLea)) - reg(s, kLsa)) << 14;
+    const Slot& sl = slots_[std::size_t(s)];
+    const bool narrow =
+        sl.pos < 0x12000 && ((reg(s, kR0) >> 5 & 3) == 0 && !sl.backward ? true : len > 0 && len >= most);
+    const std::uint32_t now = t_, t0 = now - std::uint32_t(n);
+    const std::uint32_t* const lfsr = lfsr_seq_.data() + from;
+    if (narrow) run_slot<false>(s, n, t0, lfsr, sum_l_.data() + from, sum_r_.data() + from);
+    else run_slot<true>(s, n, t0, lfsr, sum_l_.data() + from, sum_r_.data() + from);
+    t_ = now;
+}
+
+void Scsp::output_now() {
+    if (!run_.on) return;
+    slots_now();
+    if (mpro_dirty_) mpro_dirty_ = false, dsp_.load(regs_.data());
+    const int from = run_.out_f, k = runs(from);
+    output(run_.f - from, sum_l_.data() + k, sum_r_.data() + k, run_.cd + 2 * from, run_.out + 2 * from, rep_, from % rep_);
+    run_.out_f = run_.f;
+}
+
+// The slots' sums and the CD-DA inputs through their levels and MVOL.
+void Scsp::output(int n, const std::int32_t* sum_l, const std::int32_t* sum_r, const std::int16_t* cd, std::int16_t* out,
+                  int div, int phase) {
+    if (n <= 0) return;
+    const std::int32_t mv = kMvol[regs_[0x401] & 0x0f] * output_gain_;
+    // The disc's two channels through their sends and MVOL: four gains, 2048 = 1.
+    std::int32_t g[2][2] = {};
+    for (int c = 0; c < 2; ++c) {
+        const std::uint8_t s = regs_[std::size_t(16 + c) * 0x20 + 0x17];
+        std::int32_t l = 0, r = 0;
+        if (s >> 5) mix(1 << 14, s >> 5, s & 0x1f, l, r);
+        g[c][0] = (l * mv) >> 14, g[c][1] = (r * mv) >> 14;
+    }
+    const std::int32_t gll = g[0][0], glr = g[0][1], grl = g[1][0], grr = g[1][1];
+    const std::int32_t lim = mv ? (65536 * 2048) / mv : 0;  // (clamped first, the product stays in 32 bits)
+    const auto voice = [mv, lim](std::int32_t v) { return ((v < -lim ? -lim : v > lim ? lim : v) * mv) >> 11; };
+    const auto put = [](std::int32_t v) { return std::int16_t(v < -32768 ? -32768 : v > 32767 ? 32767 : v); };
+    int k = 0;  // the next slot sum
+    // At half rate a sample between two is their mean: everything comes one sample late, and nothing is held.
+    std::int32_t hl = held_l_, hr = held_r_;
+    for (int i = 0; i < n; ++i) {
+        const std::int32_t c0 = cd[2 * i], c1 = cd[2 * i + 1];
+        std::int32_t vl, vr;
+        if (div == 1) {
+            vl = hl = voice(sum_l[i]), vr = hr = voice(sum_r[i]);
+        } else if (phase == 0) {
+            const std::int32_t nl = voice(sum_l[k]), nr = voice(sum_r[k]);
+            ++k, vl = (hl + nl) >> 1, vr = (hr + nr) >> 1, hl = nl, hr = nr;
+        } else {
+            vl = hl, vr = hr;
+        }
+        out[2 * i] = put(((c0 * gll + c1 * grl) >> 11) + vl), out[2 * i + 1] = put(((c0 * glr + c1 * grr) >> 11) + vr);
+        if (++phase >= div) phase = 0;
+    }
+    held_l_ = hl, held_r_ = hr;
     for (int c = 0; c < 2; ++c) {  // EXTS, as the last sample leaves them
         const std::uint16_t v = std::uint16_t(cd[2 * (n - 1) + c]);
         regs_[0xEE0 + 2 * std::size_t(c)] = std::uint8_t(v >> 8), regs_[0xEE1 + 2 * std::size_t(c)] = std::uint8_t(v);
@@ -697,9 +908,9 @@ void Scsp::render_cd_only(std::int32_t& left, std::int32_t& right, std::int16_t 
         const std::uint8_t r = regs_[std::size_t(16 + n) * 0x20 + 0x17];
         if (r >> 5) mix(cd[n], r >> 5, r & 0x1f, sum_l, sum_r);
     }
-    const std::int64_t mv = kMvol[regs_[0x401] & 0x0f];
-    left = std::int32_t(std::clamp<std::int64_t>((sum_l * mv) >> 8, -32768, 32767));
-    right = std::int32_t(std::clamp<std::int64_t>((sum_r * mv) >> 8, -32768, 32767));
+    const std::int64_t mv = std::int64_t(kMvol[regs_[0x401] & 0x0f]) * output_gain_;
+    left = std::int32_t(std::clamp<std::int64_t>((sum_l * mv) >> 11, -32768, 32767));
+    right = std::int32_t(std::clamp<std::int64_t>((sum_r * mv) >> 11, -32768, 32767));
 }
 
 }  // namespace spe::snd

@@ -156,9 +156,12 @@ void Vdp1Device::draw() {
     if (!g_psp_vdp1_gpu) drawn_.vram = mem_.vdp1_vram;  // (the GPU path walks the live VRAM right here)
     // Kit fix (2026-12-10): the list draws from the state the previous list left, and leaves its own for the next.
     drawn_.start = carried_;
-    carried_ = gfx::vdp1_end_state((g_psp_vdp1_gpu ? mem_.vdp1_vram : drawn_.vram).data(), carried_);
+    if (!g_psp_vdp1_gpu) carried_ = gfx::vdp1_end_state(drawn_.vram.data(), carried_);
     drawn_.revision = ++revision_;
+    gfx::g_list_end_known = false;
     if (machine().vdp1_rasterize) machine().vdp1_rasterize(drawn_);
+    if (g_psp_vdp1_gpu)  // (the renderer has walked the list; one left out has not been)
+        carried_ = gfx::g_list_end_known ? gfx::g_list_end : gfx::vdp1_end_state(mem_.vdp1_vram.data(), carried_);
     window_out();
 #ifdef __PSP__
     g_psp_vdp1_us += sceKernelGetSystemTimeWide() - t_d0;

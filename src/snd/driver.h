@@ -23,9 +23,11 @@
 // loop's command check.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 #include "snd/scsp.h"
@@ -348,6 +350,12 @@ private:
     std::vector<std::int16_t> cdda_;  // queued CD-DA frames (L, R); cdda_read_ frames of them taken
     std::size_t cdda_read_ = 0;
     // The next queued CD-DA frame (silence when none).
+    void cdda_take(std::int16_t* out, std::uint32_t n) {  // the next `n` frames, silence past the last queued
+        const std::size_t have = std::min<std::size_t>(cdda_queued(), n);
+        std::memcpy(out, cdda_.data() + 2 * cdda_read_, 4 * have);
+        std::fill(out + 2 * have, out + 2 * std::size_t(n), std::int16_t(0));
+        cdda_read_ += have;
+    }
     void cdda_next(std::int16_t& l, std::int16_t& r) {
         if (cdda_read_ * 2 >= cdda_.size()) {
             l = r = 0;

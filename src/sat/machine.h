@@ -76,6 +76,8 @@ public:
     bool display_lazy = false;
     bool display_pending = true;
     std::uint32_t display_gen = 1;  // moves on when a latch changed display.vram or display.cram
+    std::array<std::uint32_t, 512> display_page{};  // the display_gen each 1 KB of display.vram last changed with
+    std::uint32_t display_cram_gen = 1;             // and display.cram
     std::uint64_t display_rev = ~std::uint64_t(0);
 
     // Standard pads on the two control ports, as the SMPC reports them, active high: bits 15..8 = Right Left Down

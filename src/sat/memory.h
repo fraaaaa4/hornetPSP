@@ -138,10 +138,10 @@ public:
         } else w32_mapped(a, v);
     }
 
-    // VDP2 VRAM / CRAM pages written since the display last latched them (Machine::vblank_out copies only these).
+    // VDP2 VRAM (by 1 KB) / CRAM written since the display last latched them (Machine::vblank_out copies only what changed there).
     // Every write path ends in Memory (the inline writes, the mapped ones, host() for DMA and file loads).
-    std::array<std::uint8_t, 128> vdp2_dirty = [] {
-        std::array<std::uint8_t, 128> d;
+    std::array<std::uint8_t, 512> vdp2_dirty = [] {
+        std::array<std::uint8_t, 512> d;
         d.fill(1);
         return d;
     }();
@@ -156,7 +156,7 @@ public:
         vdp1_written.fill(vdp1_epoch);
     }
     void mark_vdp2(std::uint32_t a) {
-        if ((a & 0x0FF80000u) == 0x05E00000u) vdp2_dirty[(a >> 12) & 127u] = 1;
+        if ((a & 0x0FF80000u) == 0x05E00000u) vdp2_dirty[(a >> 10) & 511u] = 1;
         else if ((a & 0x0FF80000u) == 0x05C00000u) vdp1_written[(a >> 10) & 511u] = vdp1_epoch;
         else if ((a & 0x0FFFF000u) == 0x05F00000u) cram_dirty = true;
     }
