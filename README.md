@@ -111,4 +111,5 @@ GPL-3.0, as Hornet: see `LICENSE`. Third-party code is listed in `third_party/PR
 This is a fan project, not affiliated with or endorsed by SEGA. Daytona USA is a trademark of SEGA.
 
 ## AI usage
+
 This port was made by Claude with heavy guidance from me, including testing on the emulator and suggesting it changes and improvements. All the improvements made over Hornet were all from me.
