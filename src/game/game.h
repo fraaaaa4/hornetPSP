@@ -39,6 +39,7 @@ void replay_pair(std::uint8_t& rec, std::uint8_t& wheel);
 extern bool g_leave_race;
 // The host's pedals are on L and R (the pause's text; PSP only).
 extern bool g_shoulder_pedals;
+extern int g_pick_pedals;  // set once by the PSP's key assign page: 0 TYPE A, 1 TYPE B (g_shoulder_pedals); -1 none
 // One button for the views: the pad's R steps through all of them, round and round (code_0600c.cpp; PSP only).
 extern bool g_view_round;
 

@@ -1,6 +1,7 @@
 // 0x06003000-0x06003FFF: the entry point, the main loop and the boot initialisation (D0002).
 #include "game/functions.h"
 #include "game/game.h"
+#include "game/poly_writers.h"
 #include "game/rate.h"
 
 namespace spe::game {
@@ -36,6 +37,7 @@ void main_loop() {
         if (G<int>(0x0607ebc0).get() != scene) {  // (the host's rate, game/rate.h)
             finish_thirds();
             rate::enter_scene(scene);
+            poly::forget_models();
         }
         G<int>(0x0607ebc0) = scene;
         // 1 << scene, built as the SH-2 code does (shifts by 16, 8, 6 and 1).

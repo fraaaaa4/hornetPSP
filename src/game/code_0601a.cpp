@@ -48,7 +48,9 @@ void f_0601a2bc() {
     G<uint>(0x0605b6d8) |= 0x80000000;
     f_06026ce0();
     f_06026ce0();
+#ifndef __PSP__  // (the PSP's page stands on the options' own ground: 0x06024d14)
     f_0602853e(4);
+#endif
     f_0602853e(8);
     f_0602853e(0xc);
     f_06028560();
@@ -63,12 +65,16 @@ void f_0601a2bc() {
 void f_0601a344() {
     f_0602761e(0x25f00020, 0x0605cf9c, 0x60);
     f_0602761e(0x25f00620, 0x0605cf9c, 0x60);
+#ifndef __PSP__
     f_0602761e(0x25f00400, 0x0605d01c, 0x40);
+#endif
     f_06019324();
+#ifndef __PSP__  // (the PSP's page has no Saturn pad: 0x06024d14)
     if (G<ushort>(0x06063d9e).get() == 0x10)
         f_06028400(4, Ptr<short>(G<uint>(0x06063c90)), 0, int(G<uint>(0x06063c94).get()));
     else
         f_06028400(4, Ptr<short>(G<uint>(0x06063c98)), 0, int(G<uint>(0x06063c9c).get()) + 0x1000);
+#endif
     f_06026ce0();
     G<byte>(0x06085ff2) = byte(G<byte>(0x06085ff2).get() + 1);
 }

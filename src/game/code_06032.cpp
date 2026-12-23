@@ -8,18 +8,37 @@
 namespace spe::game {
 
 poly::Side poly::g_side[2];
+namespace {
+// The matrix is read once for the whole batch (the output buffers never overlap the matrix stack), and each vertex's
+// three words once instead of once a row.
+void transform_now(std::uint32_t m, std::uint32_t in, std::uint32_t out, int count);
+}  // namespace
 
 // Transforms `count` vertices (three 16.16 longwords each, from `in`) by the matrix at `m` and its translation column.
 // Each output (12 bytes, from `out`) is, per row r, the middle 32 bits of the 64-bit sum of the vertex with the row,
 // plus the row's translation. The count runs as the SH-2's dt loop (a count of 0 wraps).
 void poly::transform_vertices(std::uint32_t m, std::uint32_t in, std::uint32_t out, int count) {
-    // The matrix is read once for the whole batch (the output buffers never overlap the matrix stack), and each
-    // vertex's three words once instead of once a row.
-    std::int32_t mx[12];
-    for (std::uint32_t i = 0; i < 12; ++i) mx[i] = G<int>(m + 4 * i).get();  // rows 0-8, translation 9-11 (m + 36 ..)
     if (g_skip) return;
 #if SPE_GAME_FAST_WH
-    if (Side* const side = side_of(out)) side->n = 0;
+    if (Side* const side = side_of(out)) {
+        side->n = side->count = 0;
+        if (g_direct && g_keep_models && count > 0 && count <= Side::kMax && (in & 3u) == 0 && vec::ready()) {
+            side->matrix = m, side->in = in, side->count = count;
+            return;
+        }
+    }
+    transform_now(m, in, out, count);
+#else
+    transform_now(m, in, out, count);
+#endif
+}
+namespace {
+// Reads the matrix again: what waits is transformed before anything touches the stack.
+void transform_now(std::uint32_t m, std::uint32_t in, std::uint32_t out, int count) {
+    using namespace poly;
+    std::int32_t mx[12];
+    for (std::uint32_t i = 0; i < 12; ++i) mx[i] = G<int>(m + 4 * i).get();  // rows 0-8, translation 9-11 (m + 36 ..)
+#if SPE_GAME_FAST_WH
     if (count > 0 && ((in | out) & 3u) == 0) {
         const std::uint8_t* s = plain(in, 12u * std::uint32_t(count));
         std::uint8_t* d = const_cast<std::uint8_t*>(plain(out, 12u * std::uint32_t(count)));
@@ -64,6 +83,13 @@ void poly::transform_vertices(std::uint32_t m, std::uint32_t in, std::uint32_t o
         in += 12;
         out += 12;
     } while (--n != 0);
+}
+
+}  // namespace
+void poly::side_now(Side& s) {
+    const int n = s.count;
+    s.count = 0;
+    if (n) transform_now(s.matrix, s.in, &s == &g_side[0] ? 0x060961a8 : 0x06094fa8, n);
 }
 
 // 0x06032158: transforms `count` vertices from `vertices` by the slave's matrix (0x0608a52c) into 0x060961a8.

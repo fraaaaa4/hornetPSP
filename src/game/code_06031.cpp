@@ -346,8 +346,16 @@ void project_records_vec(const Projector& w, const poly::Side& side, const std::
                 continue;
             if (a[2] & b[2] & c[2] & ~d[2] & vec::kRight) continue;  // (the listing's literal test)
             const std::int32_t z[4] = {side.cam[k0][2], side.cam[k1][2], side.cam[k2][2], side.cam[k3][2]};
-            std::uint8_t* const out = sat::g_wh_base + ((0x0608ac20u + 24u * counter) & 0xfffffu);
             const std::int32_t* const p[4] = {a, b, c, d};
+            if (poly::g_direct) {
+                gfx::Poly& o = *poly::poly_slot(counter);
+                for (std::uint32_t j = 0; j < 4; ++j) o.xy[2 * j] = std::int16_t(p[j][0]), o.xy[2 * j + 1] = std::int16_t(p[j][1]);
+                o.fade = 0, o.tex = poly::poly_texture(poly::be16(rec + 14), flag), o.mode = std::uint8_t((mode >> 4) & 0xf);
+                poly::poly_key(counter, sort_key(w, mode & 7u, z));
+                ++counter;
+                continue;
+            }
+            std::uint8_t* const out = sat::g_wh_base + ((0x0608ac20u + 24u * counter) & 0xfffffu);
             for (std::uint32_t j = 0; j < 4; ++j)
                 poly::put16(out + 8 + 4 * j, std::uint16_t(p[j][0])),
                     poly::put16(out + 10 + 4 * j, std::uint16_t(p[j][1]));
@@ -396,6 +404,14 @@ void project_records_fast(const Projector& w, const std::uint8_t* recs, std::uin
         if (xy[0] >= 176 && xy[2] >= 176 && xy[4] >= 176 && xy[6] < 176) continue;  // (the listing's literal test)
         if (xy[1] < -127 && xy[3] < -127 && xy[5] < -127 && xy[7] < -127) continue;
         if (xy[1] >= 81 && xy[3] >= 81 && xy[5] >= 81 && xy[7] >= 81) continue;
+        if (poly::g_direct) {
+            gfx::Poly& o = *poly::poly_slot(counter);
+            for (std::uint32_t i = 0; i < 8; ++i) o.xy[i] = std::int16_t(xy[i]);
+            o.fade = 0, o.tex = poly::poly_texture(poly::be16(rec + 14), flag), o.mode = std::uint8_t((mode >> 4) & 0xf);
+            poly::poly_key(counter, sort_key(w, mode & 7u, z));
+            G<uint>(w.counter) = ++counter;
+            continue;
+        }
         std::uint8_t* const out = sat::g_wh_base + ((0x0608ac20u + 24u * counter) & 0xfffffu);
         for (std::uint32_t i = 0; i < 8; ++i) poly::put16(out + 8 + 2 * i, std::uint16_t(xy[i]));
         poly::put16(out + 6, poly::be16(rec + 14));
@@ -409,6 +425,13 @@ void project_records_fast(const Projector& w, const std::uint8_t* recs, std::uin
 
 void project_records(const Projector& w, int param_1, ushort param_2, int param_3) {
     if (poly::g_skip) return;
+    if (poly::Side* const s = poly::side_of(w.vertices); s && s->count) {
+        if (param_3 > 0 && (param_1 & 3) == 0 &&
+            poly::call_car(*s, w.counter, w.key_table, std::uint32_t(param_1), param_3, std::uint8_t(param_2)))
+            return;
+        poly::side_now(*s);
+    }
+    poly::models_now();
 #if SPE_GAME_FAST_WH
     const poly::Side* const side = poly::side_of(w.vertices);
     if (side->n && param_3 > 0 && (param_1 & 3) == 0 && !wide::modern() && wide::margin() == 0)
@@ -448,6 +471,15 @@ void project_records(const Projector& w, int param_1, ushort param_2, int param_
         if (kept) {
             const std::uint32_t counter = G<uint>(w.counter).get();
             const std::uint32_t out = 0x0608ac20u + 24u * counter;
+            if (poly::g_direct) {
+                gfx::Poly& o = *poly::poly_slot(counter);
+                for (std::uint32_t i = 0; i < 8; ++i) o.xy[i] = std::int16_t(xy[i]);
+                const std::uint16_t mode_word = G<ushort>(rec + 12).get();
+                o.fade = 0, o.tex = poly::poly_texture(G<ushort>(rec + 14).get(), std::uint8_t(param_2));
+                o.mode = std::uint8_t((mode_word >> 4) & 0xf), poly::poly_key(counter, sort_key(w, mode_word & 7u, z));
+                G<uint>(w.counter) = counter + 1;
+                continue;
+            }
             for (std::uint32_t i = 0; i < 8; ++i) G<ushort>(out + 8 + 2 * i) = std::uint16_t(xy[i]);
             const std::uint16_t mode_word = G<ushort>(rec + 12).get();
             G<ushort>(out + 6) = G<ushort>(rec + 14).get();

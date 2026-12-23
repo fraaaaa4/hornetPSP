@@ -8,6 +8,7 @@ namespace spe::game {
 
 bool g_leave_race = false;
 bool g_shoulder_pedals = false;
+int g_pick_pedals = -1;
 bool g_view_round = false;
 
 namespace {
@@ -85,15 +86,14 @@ void f_06009098() {
     else
         f_06034900();
     f_06012198();
-    if (G<byte>(0x06078654).get() == 1) {
-        f_0600bb94();
-        f_060053ac(Ptr<int>(0x06063ef8), Ptr<int>(0x06063eec), G<uint>(0x06063e24));
-    } else {
-        f_060055bc();
-    }
-    f_0600bffc();
-    pause_text();
-    f_060078dc();
+    const bool behind = G<byte>(0x06078654).get() == 1;
+    if (behind) f_0600bb94();
+    else f_060055bc();
+    smooth::pictures(behind ? smooth::kBehind : smooth::kKeys, [] {
+        f_0600bffc();
+        pause_text();
+        f_060078dc();
+    });
 }
 
 // 0x06009290: scene 16, the start: scene word 0x11, one more intro camera frame (0x06012198 on course 0, else
@@ -159,18 +159,15 @@ void f_060092d0() {
     f_0600de70();
     f_0600a914();
     f_0600bb94();
-    const int pictures = smooth::begin();  // (1; the PSP's 30 pictures a second: 1 and 2 in turn, game/smooth.h)
-    for (int i = 0; i < pictures; ++i) {
-        smooth::picture(i);
-        f_060053ac(Ptr<int>(0x06063ef8), Ptr<int>(0x06063eec), G<uint>(0x06063e24));
+    // (One picture; the PSP's 30 and 60 a second: up to 3, game/smooth.h. The view 0x060053ac is set there.)
+    smooth::pictures(smooth::kBehind, [] {
         f_0601d9b0();
         f_0600bffc();
         replay_caption();
         pause_text();
         if (G<int>(G<uint>(0x0607e944).get() + 0xbc).get() > 0) f_0600a084();
         f_060078dc();
-    }
-    smooth::end();
+    });
 }
 
 // 0x06009508: scene 0x1c, the pit stop's first frame (entered from the race when 0x0602d9f0 set 0x0605a1c4 = 1): the
@@ -322,8 +319,10 @@ void f_06009788() {
         } else {
             psp_text(0x696, G<ushort>(0x0607ed8c).get() != 0 ? "SQUARE TO SKIP REPLAY" : "SQUARE TO RESTART GAME");
             psp_text(0x794, "TRIANGLE TO EXIT TO MENU");
-            psp_text(0x896, smooth::g_wanted ? "CIRCLE FOR TWENTY FPS" : "CIRCLE FOR THIRTY FPS");
-            psp_text(0x994, g_shoulder_pedals ? "X FOR X AND SQUARE PEDALS" : "X FOR L AND R PEDALS     ");
+            psp_text(0x896, smooth::g_fps == 60   ? "CIRCLE FOR TWENTY FPS"
+                            : smooth::g_fps == 30 ? "CIRCLE FOR SIXTY FPS "
+                                                  : "CIRCLE FOR THIRTY FPS");
+            psp_text(0x994, g_shoulder_pedals ? "X FOR CONTROLS TYPE A" : "X FOR CONTROLS TYPE B");
         }
 #else
         if ((count & 0x10) != 0) {
@@ -404,11 +403,12 @@ void f_06009c48() {
     f_0600df66();
     f_0600a914();
     f_0600bb94();
-    f_060053ac(Ptr<int>(0x06063ef8), Ptr<int>(0x06063eec), G<uint>(0x06063e24));
-    f_0600bffc();
-    if (G<ushort>(0x0607ed8c).get() != 0) f_060033e6();
-    if (G<int>(G<uint>(0x0607e944).get() + 0xbc).get() > 0) f_0600a084();
-    f_060078dc();
+    smooth::pictures(smooth::kBehind, [] {
+        f_0600bffc();
+        if (G<ushort>(0x0607ed8c).get() != 0) f_060033e6();
+        if (G<int>(G<uint>(0x0607e944).get() + 0xbc).get() > 0) f_0600a084();
+        f_060078dc();
+    });
 }
 
 // 0x06009cfc: scene 0x18, the race end's set-up: 0x0605a016 = 3, the result screen (0x06014a74), the result's sound
@@ -510,8 +510,10 @@ void f_06009f10() {
         f_0600de40();
         f_0600a914();
         f_060055bc();
-        f_0600bffc();
-        f_060078dc();
+        smooth::pictures(smooth::kKeys, [] {
+            f_0600bffc();
+            f_060078dc();
+        });
         return;
     }
     G<uint>(0x0605a00c) = 0;

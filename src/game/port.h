@@ -175,6 +175,10 @@ __attribute__((always_inline)) inline void store(std::uint32_t a, T v) {
     }
 }
 
+#if SPE_GAME_FAST_WH
+// The same from work RAM to the background memory (0x05e00000), in game.cpp: only the words that change are written.
+bool copy_to_vdp2(std::uint32_t dst, std::uint32_t src, std::uint32_t n);
+#endif
 // A copy of `n` bytes inside work RAM high that does not overlap: the image is big-endian either way, so the bytes
 // move as they are. False when the ranges are not that (the caller's element loop then runs as before).
 inline bool fast_copy(std::uint32_t dst, std::uint32_t src, std::uint32_t n) {
@@ -186,6 +190,7 @@ inline bool fast_copy(std::uint32_t dst, std::uint32_t src, std::uint32_t n) {
             return true;
         }
     }
+    if ((dst & 0x0ff80001u) == 0x05e00000u && n >= 8) return copy_to_vdp2(dst, src, n);
 #else
     (void)dst, (void)src, (void)n;
 #endif

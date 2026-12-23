@@ -1,6 +1,7 @@
 // 0x06008000-0x06008FFF: the scene handlers of the table at 0x0600307c (D0002).
 #include "game/functions.h"
 #include "game/rate.h"
+#include "game/smooth.h"
 
 namespace spe::game {
 
@@ -294,9 +295,11 @@ void f_06008a18() {
         f_0600a914();
         f_060055bc();
         f_0600338c(uint(G<int>(0x0607ebcc).get()), 0x15);
-        f_0600bffc();
-        if (G<int>(0x0607ebcc).get() < 0x245) f_0601aeb6();
-        f_060078dc();
+        smooth::pictures(smooth::kKeys, [] {
+            f_0600bffc();
+            if (G<int>(0x0607ebcc).get() < 0x245 && !rate::still()) f_0601aeb6();
+            f_060078dc();
+        });
         return;
     }
     if (G<int>(0x0607ebcc).get() >= 0) {

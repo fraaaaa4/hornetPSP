@@ -33,6 +33,22 @@ void slow_store(std::uint32_t a, std::uint32_t v, int size) {
     else if (size == 2) mem().w16(a, std::uint16_t(v));
     else mem().w32(a, v);
 }
+bool copy_to_vdp2(std::uint32_t dst, std::uint32_t src, std::uint32_t n) {
+    sat::Memory& m = mem();
+    const std::uint32_t at = dst & 0x7ffffu;
+    if ((src & 1u) || at + n > 0x80000u || (src & 0x0fffffffu) >= 0x06100000u ||
+        ((src & 0x0ff00000u) != 0x06000000u && (src & 0x0ff00000u) != 0x00200000u))
+        return false;
+    const std::uint8_t* const s = m.host(src, n);
+    if (!s) return false;
+    std::uint8_t* const d = m.vdp2_vram.data() + at;
+    for (std::uint32_t i = 0; i + 1 < n; i += 2) {
+        std::uint16_t x, y;
+        std::memcpy(&x, __builtin_assume_aligned(s + i, 2), 2), std::memcpy(&y, __builtin_assume_aligned(d + i, 2), 2);
+        if (x != y) std::memcpy(__builtin_assume_aligned(d + i, 2), &x, 2), m.vdp2_dirty[(at + i) >> 10] = 1;
+    }
+    return true;
+}
 #endif
 }  // namespace spe::game
 

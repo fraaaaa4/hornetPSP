@@ -291,6 +291,22 @@ void f_060055bc() {
     f_06038520();
 }
 
+// The end of 0x060055bc again, by the words it left (the eye 0x06063df8.., the angles 0x06063eec..), moved between two steps:
+// the view matrix and screen 4's offset (game/smooth.cpp).
+void keys_view() {
+    const int pitch = G<int>(0x06063eec), yaw = G<int>(0x06063ef0);
+    fine::DrawScope draw;
+    f_06026e0c();
+    if (G<byte>(0x06078663).get() != 0) f_06026e60(int(0xffff0000u), 0x10000, 0x10000);
+    f_06026e94(-pitch);
+    f_06026ede(-yaw);
+    f_06026e2e(uint(-G<int>(0x06063df8).get()), uint(-G<int>(0x06063dfc).get()), uint(-G<int>(0x06063e00).get()));
+    f_0603850c(4);
+    f_0603853c(G<byte>(0x06078663).get() != 0 ? (std::uint32_t(yaw) << 10) + 0x01a00000u : 0xffa00000u - (std::uint32_t(yaw) << 10),
+               0x003a0000u - (std::uint32_t(pitch) << 9), 0);
+    f_06038520();
+}
+
 // 0x06005788: the race screen's fixed text (screen 8): the record 0x06063770 at 0x80; in Saturn mode (0x06085ff4) the
 // rows 3..8 of the map (pointer 0x0606129c, from cell 12) moved up two rows and the text 0x0605acdf at 0x318; the
 // record 0x06063778 on row 7 (Saturn mode 5), column 25, unless bit 0 of 0x0607eab8 is set; the lap count 0x06063f28

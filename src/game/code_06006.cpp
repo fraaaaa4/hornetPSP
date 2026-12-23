@@ -203,6 +203,9 @@ void f_060064f2() {
 // 0x060067c8: applies the pad mapping for the device byte at 0x0605d240 (0x06026590) and sets the two words
 // 0x06063f48 / 0x06063f4a to 0x4000 / 0x8000, or swapped when the byte 0x06078663 is set. Returns that byte.
 int f_060067c8() {
+#ifdef __PSP__
+    G<byte>(0x0605d240) = 0;  // (the PSP's buttons have their own two layouts: 0x06024d14)
+#endif
     f_06026590(G<char>(0x0605d240), short(f_0601a5f8()));
     const bool swapped = G<char>(0x06078663) != 0;
     G<ushort>(0x06063f48) = swapped ? 0x8000 : 0x4000;

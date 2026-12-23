@@ -1,5 +1,6 @@
 // 0x06024000-0x06024FFF: the key assignment screen (options row 6).
 #include "game/functions.h"
+#include "game/game.h"
 
 namespace spe::game {
 
@@ -10,6 +11,34 @@ void key_redraw() {
     if (G<ushort>(0x06089ec4).get() == 0xa9) f_06025224(G<int>(0x06089ec8));
     else f_06025478(G<int>(0x06089ec8));
 }
+
+#ifdef __PSP__
+// The PSP's own page: TYPE A and TYPE B, the two layouts of its buttons (pad_map.h), the same setting as in the pause.
+// The game's assignment of the Saturn's buttons stays at its TYPE A. States: 0 set up, 1 the choice, 2 leave.
+void psp_text(int offset, const char* s) {
+    SatStack frame;
+    Ptr<char> t = frame.alloc<char>(48);
+    for (std::uint32_t i = 0; i < 47 && s[i]; ++i) G<char>(t.addr + i) = s[i];
+    f_060284ae(8, offset, 0x90, t);
+}
+void psp_key_page(int type) {
+    // the red names of the game's own page (records 0x06063750 + 8 x code) and each layout's buttons
+    static constexpr std::uint8_t kNames[5] = {0x88, 0x89, 0x8a, 0x8b, 0x8c};
+    static const char* const kButtons[2][5] = {{"X       ", "SQUARE  ", "R       ", "L       ", "TRIANGLE"},
+                                               {"R       ", "L       ", "CIRCLE  ", "SQUARE  ", "TRIANGLE"}};
+    const auto rec = [](std::uint32_t r, int offset, int bank) {
+        f_06028400(8, Ptr<short>(G<uint>(r)), offset, int(G<uint>(r + 4).get()) + bank);
+    };
+    f_060284ae(8, 0x2a4, 0x90, P<char>(0x06058f94 + std::uint32_t(type) * 8));
+    rec(0x06063b78, 0x10, 0x6000);
+    for (int i = 0; i < 5; ++i) {
+        const int row = 9 + i * 3;
+        rec(0x06063750 + kNames[i] * 8u, (row * 64 + 11) * 2, 0x8000);
+        psp_text((row * 64 + 24) * 2, kButtons[type][i]);
+    }
+    psp_text(0xc08, "PRESS X TO SELECT. SQUARE TO CANCEL.");
+}
+#endif
 
 }  // namespace
 
@@ -39,11 +68,29 @@ void f_06024d14() {
         f_0600511e(0x25e76efc, 0x17700, 0, 8);
         G<ushort>(kind) = ushort(f_0601a5f8());
         G<ushort>(0x06089ec6) = 0;
+#ifdef __PSP__
+        G<int>(type) = g_shoulder_pedals ? 1 : 0;
+        psp_key_page(G<int>(type).get());
+#else
         G<int>(type) = G<sbyte>(0x0605d240).get();
         f_06025070();
         f_06025148();
         key_redraw();
+#endif
     }
+#ifdef __PSP__
+    if (G<byte>(state).get() == 1) {
+        f_06026518(G<ushort>(0x06089ec6));
+        const std::uint16_t edge = G<ushort>(0x06063d9a);
+        if ((edge & 0xe00) != 0) g_pick_pedals = G<int>(type).get();
+        if ((edge & 0xf00) != 0) {
+            G<byte>(state) = 2;
+        } else if ((edge & 0xc000) != 0) {
+            G<int>(type) = G<int>(type).get() ^ 1;
+            psp_key_page(G<int>(type).get());
+        }
+    }
+#else
     if (G<byte>(state).get() == 1) {
         f_06026518(G<ushort>(0x06089ec6));
         const std::uint16_t edge = G<ushort>(0x06063d9a);
@@ -95,6 +142,7 @@ void f_06024d14() {
         key_redraw();
         G<byte>(state) = 1;
     }
+#endif
     if (G<byte>(state).get() == 2) {
         G<byte>(state) = 0;
         G<byte>(0x06061199) = 0;

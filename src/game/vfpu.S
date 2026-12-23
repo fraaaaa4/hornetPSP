@@ -156,3 +156,134 @@ dv_face:
  jr $31
  nop
 .end dv_face
+
+.globl dv_mesh
+.ent dv_mesh
+// dv_mesh(const float *in /* x y z 1 */, int *out /* 32 bytes a corner: dv_points' sx sy code, z 16.16; camera x y z - */, int fours,
+//         const float *k /* dv_points' k; the matrix's rows with the place */)
+dv_mesh:
+ lv.q C700,0($7)
+ lv.q C710,16($7)
+ lv.q C400,32($7)
+ lv.q C410,48($7)
+ lv.q C420,64($7)
+ lv.q C430,80($7)
+ lv.q C500,96($7)
+ lv.q C510,112($7)
+ lv.q C520,128($7)
+ lv.q C530,144($7)
+ lv.q C720,160($7)
+ lv.q C730,176($7)
+1:
+ lv.q C300,0($4)
+ lv.q C310,16($4)
+ lv.q C320,32($4)
+ lv.q C330,48($4)
+ lv.q C630,192($7)
+ addiu $6,$6,-1
+ addiu $4,$4,64
+ vdot.q S002,C300,C630
+ vdot.q S012,C310,C630
+ vdot.q S022,C320,C630
+ vdot.q S032,C330,C630
+ vdot.q S000,C300,C720
+ vdot.q S010,C310,C720
+ vdot.q S020,C320,C720
+ vdot.q S030,C330,C720
+ vrcp.q C100,R002
+ vdot.q S001,C300,C730
+ vdot.q S011,C310,C730
+ vdot.q S021,C320,C730
+ vdot.q S031,C330,C730
+ vsge.q C600,C530,R002
+ vscl.q C110,C100,S700
+ vscl.q C120,C100,S701
+ vscl.q C600,C600,S702
+ vmul.q C130,R000,C110
+ vmul.q C100,R001,C120
+ vslt.q C200,C130,C400
+ vsge.q C210,C130,C410
+ vslt.q C220,C100,C420
+ vsge.q C230,C100,C430
+ vslt.q C610,C130,C500
+ vsge.q C620,C130,C510
+ vslt.q C630,C100,C500
+ vsge.q C110,C100,C520
+ vdot.q S120,R200,C710
+ vdot.q S121,R201,C710
+ vdot.q S122,R202,C710
+ vdot.q S123,R203,C710
+ vmax.q C610,C610,C620
+ vmax.q C630,C630,C110
+ vf2id.q R300,C130,0
+ vf2id.q R301,C100,0
+ vmax.q C610,C610,C630
+ vadd.q C120,C120,C600
+ vscl.q C610,C610,S703
+ vadd.q C120,C120,C610
+ vf2iz.q R303,R002,16
+ vf2iz.q R302,C120,0
+ sv.q C000,16($5)
+ sv.q C010,48($5)
+ sv.q C020,80($5)
+ sv.q C030,112($5)
+ sv.q C300,0($5)
+ sv.q C310,32($5)
+ sv.q C320,64($5)
+ sv.q C330,96($5)
+ bne $6,$0,1b
+ addiu $5,$5,128
+ jr $31
+ nop
+.end dv_mesh
+
+.globl dv_mesh_face
+.ent dv_mesh_face
+// dv_mesh_face(const float *in /* a normal, and where its first corner lies in out */, int *out /* dv_mesh's */, int fours,
+//              const float *k /* the matrix's rows */): from 256 bytes before out, over 0 when the polygon faces the camera
+dv_mesh_face:
+ lv.q C700,0($7)
+ lv.q C710,16($7)
+ lv.q C720,32($7)
+ addiu $15,$5,-256
+1:
+ lw $8,12($4)
+ lw $9,28($4)
+ lw $10,44($4)
+ lw $11,60($4)
+ lv.q C000,0($4)
+ lv.q C010,16($4)
+ lv.q C020,32($4)
+ lv.q C030,48($4)
+ addu $8,$8,$5
+ addu $9,$9,$5
+ addu $10,$10,$5
+ addu $11,$11,$5
+ lv.q C100,16($8)
+ lv.q C110,16($9)
+ lv.q C120,16($10)
+ lv.q C130,16($11)
+ vdot.t S200,C700,C000
+ vdot.t S201,C710,C000
+ vdot.t S202,C720,C000
+ vdot.t S210,C700,C010
+ vdot.t S211,C710,C010
+ vdot.t S212,C720,C010
+ vdot.t S220,C700,C020
+ vdot.t S221,C710,C020
+ vdot.t S222,C720,C020
+ vdot.t S230,C700,C030
+ vdot.t S231,C710,C030
+ vdot.t S232,C720,C030
+ addiu $6,$6,-1
+ addiu $4,$4,64
+ vdot.t S500,C200,C100
+ vdot.t S501,C210,C110
+ vdot.t S502,C220,C120
+ vdot.t S503,C230,C130
+ sv.q C500,0($15)
+ bne $6,$0,1b
+ addiu $15,$15,16
+ jr $31
+ nop
+.end dv_mesh_face

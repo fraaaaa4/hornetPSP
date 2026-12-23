@@ -240,31 +240,11 @@ byte f_06034e58() {
 // is counted from the most significant bit (field = position << 8 | width). The loops are the SH-2's, so a width of
 // 0 behaves as it does there. Callers use it as a "changed" flag (value 1, width 1) on a word of dirty bits.
 void f_06034f78(uint value, uint field, uint addr) {
-    const int width = int(field & 0xff);
-    const int pos = int((field & 0xff00) >> 8);
-    uint mask = 0;  // the low `width` ones
-    uint keep = 0xffffffffu;
-    int n = width;
-    for (;;) {
-        mask = mask * 2 + 1;
-        keep <<= 1;
-        if (--n <= 0) break;
-        mask = mask * 2 + 1;
-        keep <<= 1;
-        if (--n <= 0) break;
-    }
-    uint field_bits = value & mask;
-    n = 32 - width - pos;
-    if (n != 0) {
-        for (;;) {
-            keep = keep * 2 + 1;  // the bits outside the field
-            field_bits <<= 1;
-            if (--n <= 0) break;
-            keep = keep * 2 + 1;
-            field_bits <<= 1;
-            if (--n <= 0) break;
-        }
-    }
+    const int width = int(field & 0xff), pos = int((field & 0xff00) >> 8), n = 32 - width - pos;
+    // The SH-2 counts both down a bit at a time, each loop at least once (the second not at all for 0).
+    const int ones = width > 1 ? width : 1, up = n == 0 ? 0 : n > 1 ? n : 1;
+    const uint mask = ones >= 32 ? 0xffffffffu : (1u << ones) - 1u;
+    const uint field_bits = up >= 32 ? 0u : (value & mask) << up, keep = up >= 32 ? 0xffffffffu : ~(mask << up);
     G<uint>(addr) = field_bits | (keep & G<uint>(addr).get());
 }
 

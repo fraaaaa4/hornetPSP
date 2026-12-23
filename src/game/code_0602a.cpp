@@ -1,5 +1,7 @@
 // 0x0602a000-0x0602AFFF.
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <array>
 #include <map>
 
@@ -108,6 +110,15 @@ std::uint32_t mode_key(std::uint32_t table, unsigned mode, const std::int32_t (&
 // the flag at +5; the key's -key >> 12 at 0x0606a4f8[counter]; the counter advances.
 void emit(std::uint32_t counter_addr, std::uint32_t out, std::uint32_t rec, const std::int32_t (&xy)[8],
           std::uint8_t flag, std::uint32_t key) {
+    if (g_direct) {
+        const std::uint32_t slot = G<uint>(counter_addr).get();
+        gfx::Poly& p = *poly_slot(slot);
+        for (std::uint32_t i = 0; i < 8; ++i) p.xy[i] = std::int16_t(xy[i]);
+        p.fade = 0, p.tex = poly_texture(G<ushort>(rec + 14).get(), flag), poly_key(slot, key);
+        p.mode = std::uint8_t((G<ushort>(rec + 12).get() >> 4) & 0xf);
+        G<uint>(counter_addr) = slot + 1;
+        return;
+    }
     for (std::uint32_t i = 0; i < 8; ++i) G<ushort>(out + 8 + 2 * i) = std::uint16_t(xy[i]);
     G<ushort>(out + 6) = G<ushort>(rec + 14).get();
     G<byte>(out + 4) = std::uint8_t((G<ushort>(rec + 12).get() >> 4) & 0xf);
@@ -325,7 +336,16 @@ bool fast_front(const Mat& m, const std::uint8_t* rec, const V3& c) {
     return sh2::mac3(c.x, row_dot(m, 0, n), c.y, row_dot(m, 1, n), c.z, row_dot(m, 2, n)) > 0;
 }
 void fast_emit(std::uint32_t counter_addr, std::uint32_t counter, std::uint32_t out_at, const std::uint8_t* rec,
-               std::uint16_t mode, const std::int32_t (&xy)[8], std::uint8_t flag, std::uint32_t key) {
+               std::uint16_t mode, const std::int32_t (&xy)[8], std::uint8_t flag, std::uint32_t key, std::uint32_t fade) {
+    if (g_direct) {
+        gfx::Poly& p = *poly_slot(counter);
+        for (std::uint32_t i = 0; i < 8; ++i) p.xy[i] = std::int16_t(xy[i]);
+        p.fade = fade, p.tex = poly_texture(be16(rec + 14), flag), poly_key(counter, key);
+        p.mode = std::uint8_t((mode >> 4) & 0xf);
+        G<uint>(counter_addr) = counter + 1;
+        return;
+    }
+    fade_slot(counter, fade);
     std::uint8_t* const out = sat::g_wh_base + (out_at & 0xfffffu);
     for (std::uint32_t i = 0; i < 8; ++i) put16(out + 8 + 2 * i, std::uint16_t(xy[i]));
     put16(out + 6, be16(rec + 14));
@@ -375,13 +395,50 @@ std::uint32_t run_cached_fast(const CachedWriter& w, const std::uint8_t* recs, c
         if (!ok || !on_screen(xy, w.right_clip_literal)) continue;
         const std::uint32_t fade = g_far_limit ? fade_of(d) : 0;
         if (fade == kFadeGone) continue;
-        fade_slot(counter, fade);
         std::uint32_t key = mode_key(w.key_table, mode & 7u, d);
         if (w.key_lift && lift_at > std::int32_t(std::uint32_t(y0) + 0x20000u)) key += 0x000a0000u;
-        fast_emit(w.counter, counter, 0x0608ac20u + 24u * (counter & 0xffffu), rec, mode, xy, flag, key);
+        fast_emit(w.counter, counter, 0x0608ac20u + 24u * (counter & 0xffffu), rec, mode, xy, flag, key, fade);
         ++counter;
     }
     return counter;
+}
+// The game's near clippers (0x060276cc, 0x060279b0, 0x06029740, by the count of corners behind) on corners in registers:
+// a corner behind goes a tenth of the way towards one in front, again and again, until it is in front too. (All the steps
+// towards the same corner at once, by the depth alone: within a hair of the game's repeated products.)
+void near_clip(V3 (&c)[4], unsigned bits, unsigned behind, std::int32_t near) {
+    const auto pull = [](V3& a, const V3& b) {
+        a.x = sh2::fixmul(b.x, 0x1999) + sh2::fixmul(a.x, 0xe666), a.y = sh2::fixmul(b.y, 0x1999) + sh2::fixmul(a.y, 0xe666);
+        a.z = sh2::fixmul(b.z, 0x1999) + sh2::fixmul(a.z, 0xe666) + 4;
+    };
+    const auto all_the_way = [](V3& a, const V3 b, std::int32_t past) {  // until its depth is over `past`
+        const float dz = float(a.z - b.z), need = float(past) - float(b.z);
+        float f = 0.89999390f;
+        for (int n = 0; f * dz <= need && n < 200; ++n) f *= 0.89999390f;
+        a.x = b.x + std::int32_t(float(a.x - b.x) * f), a.y = b.y + std::int32_t(float(a.y - b.y) * f), a.z = b.z + std::int32_t(dz * f);
+    };
+    if (behind == 1) {
+        const std::int32_t least = G<int>(0x06063f04).get();
+        const unsigned i = bits & 1u ? 0 : bits & 2u ? 1 : bits & 4u ? 2 : 3, next = (i + 1) & 3u, prev = (i + 3) & 3u;
+        all_the_way(c[i], c[c[next].z < c[prev].z ? prev : next], least - 1);
+    } else if (behind == 2) {
+        // (Two side by side, each towards its own neighbour in front; one across from the other: both towards the same.)
+        if (bits != 5u && bits != 10u) {
+            for (unsigned i = 0; i < 4; ++i)
+                if (bits >> i & 1u) all_the_way(c[i], c[bits >> ((i + 1) & 3u) & 1u ? (i + 3) & 3u : (i + 1) & 3u], near);
+            return;
+        }
+        for (unsigned left = bits; left;)
+            for (unsigned i = 0; i < 4; ++i) {
+                if (!(left >> i & 1u)) continue;
+                const unsigned next = (i + 1) & 3u, prev = (i + 3) & 3u;
+                pull(c[i], c[bits >> next & 1u ? prev : next]);
+                if (c[i].z > near) left &= ~(1u << i);
+            }
+    } else {
+        const unsigned anchor = !(bits & 1u) ? 0 : !(bits & 2u) ? 1 : !(bits & 4u) ? 2 : 3;
+        for (unsigned i = 0; i < 4; ++i)
+            if (i != anchor) all_the_way(c[i], c[anchor], near);
+    }
 }
 // A record of a clipping writer with its four corners, clipped by the game's own clippers where it must be. False:
 // dropped.
@@ -396,14 +453,7 @@ bool clipped_one(const ClipWriter& w, const Mat& m, std::int32_t near, const Fas
         if (k == 0 && (mode & 8) == 0 && !fast_front(m, rec, c[0])) return false;
     }
     if (behind == 4) return false;
-    if (behind) {  // the game's own near clippers, on its buffers
-        for (std::uint32_t k = 0; k < 4; ++k)
-            store3(w.camera + 12 * k, c[k]), G<ushort>(w.near_flags + 2 * k) = std::uint16_t((bits >> k) & 1u);
-        if (behind == 1) f_060276cc(Ptr<int>(w.camera), Ptr<short>(w.near_flags));
-        else if (behind == 2) f_060279b0(Ptr<int>(w.camera), Ptr<short>(w.near_flags));
-        else f_06029740(Ptr<int>(w.camera), Ptr<short>(w.near_flags));
-        for (std::uint32_t k = 0; k < 4; ++k) c[k] = load3(w.camera + 12 * k);
-    }
+    if (behind) near_clip(c, bits, behind, near);
     unsigned outside = 0;
     bits = 0;
     for (std::uint32_t k = 0; k < 4; ++k) {
@@ -437,11 +487,10 @@ std::uint32_t run_clipped_fast(const ClipWriter& w, const std::uint8_t* recs, co
         if (!clipped_one(w, m, near, verts, rec, mode, xy, d)) continue;
         const std::uint32_t fade = g_far_limit ? fade_of(d) : 0;
         if (fade == kFadeGone) continue;
-        fade_slot(counter, fade);
         std::uint32_t key = mode_key(w.key_table, mode & 7u, d);
         if (w.key_lift && lift_at > std::int32_t(std::uint32_t(verts.get(std::int32_t(be16(rec + 20))).y) + 0x20000u))
             key += 0x000a0000u;
-        fast_emit(w.counter, counter, 0x0608ac20u + 24u * counter, rec, mode, xy, flag, key);
+        fast_emit(w.counter, counter, 0x0608ac20u + 24u * counter, rec, mode, xy, flag, key, fade);
         ++counter;
     }
     return counter;
@@ -522,11 +571,10 @@ std::uint32_t run_cached_vec(const CachedWriter& w, const std::uint8_t* recs, co
                                        s.cam[s.at[i][3]][2]};
             const std::uint32_t fade = g_far_limit ? fade_of(d) : 0;
             if (fade == kFadeGone) continue;
-            fade_slot(counter, fade);
             std::uint32_t key = mode_key(w.key_table, mode & 7u, d);
             if (w.key_lift && lift_at > std::int32_t(std::uint32_t(s.cam[s.at[i][0]][1]) + 0x20000u))
                 key += 0x000a0000u;
-            fast_emit(w.counter, counter, 0x0608ac20u + 24u * (counter & 0xffffu), r, mode, xy, flag, key);
+            fast_emit(w.counter, counter, 0x0608ac20u + 24u * (counter & 0xffffu), r, mode, xy, flag, key, fade);
             ++counter;
         }
     }
@@ -563,15 +611,245 @@ std::uint32_t run_clipped_vec(const ClipWriter& w, const std::uint8_t* recs, con
             } else if (all & (vec::kLeft | vec::kRight | vec::kTop | vec::kBottom)) continue;
             const std::uint32_t fade = g_far_limit ? fade_of(d) : 0;
             if (fade == kFadeGone) continue;
-            fade_slot(counter, fade);
             std::uint32_t key = mode_key(w.key_table, mode & 7u, d);
             if (w.key_lift && lift_at > std::int32_t(std::uint32_t(verts.get(std::int32_t(be16(r + 20))).y) + 0x20000u))
                 key += 0x000a0000u;
-            fast_emit(w.counter, counter, 0x0608ac20u + 24u * counter, r, mode, xy, flag, key);
+            fast_emit(w.counter, counter, 0x0608ac20u + 24u * counter, r, mode, xy, flag, key, fade);
             ++counter;
         }
     }
     return counter;
+}
+// ---- The course's models kept ready
+// A model (a list of records and its corner table) stands unchanged in work RAM as long as its scene does. At its first use
+// it is taken apart into pieces of at most 60 corners and 60 polygons, in the unit's own numbers; from then on a picture
+// transforms, projects and tests a piece in one go, and reads of the game's data only what is clipped.
+struct ModelPolygon {
+    std::uint8_t v[4];   // corners of the piece
+    std::uint16_t mode, word;  // the record's +12 and +14
+};
+struct ModelPiece {
+    const float (*corner)[4];
+    const vec::Normal* normal;
+    const ModelPolygon* poly;
+    std::uint16_t corners, polygons;
+    std::int32_t last;  // the record of the piece's first polygon (they go down from there)
+};
+struct Model {
+    std::uint32_t records = 0, vertices = 0;
+    std::int32_t count = 0;
+    std::uint32_t era = 0;
+    std::uint16_t piece = 0, pieces = 0;
+#ifdef SPE_MODEL_CHECK
+    std::uint32_t sum = 0;
+#endif
+};
+struct Models {
+    static constexpr int kSlots = 2048, kPieces = 4096;
+    static constexpr std::size_t kPool = 1536u << 10;
+    Model slot[kSlots];
+    ModelPiece piece[kPieces];
+    alignas(64) std::uint8_t pool[kPool];
+    std::size_t used = 0;
+    int models = 0, pieces = 0;
+    std::uint32_t era = 1;
+
+#ifdef SPE_MODEL_CHECK
+    static std::uint32_t sum_of(const std::uint8_t* r, const FastVerts& v, int n) {
+        std::uint32_t h = 1;
+        for (int i = 0; i < 24 * n; ++i) h = (h ^ r[i]) * 16777619u;
+        for (int i = 0; i < n; ++i)
+            for (int k = 0; k < 4; ++k) {
+                const V3 a = v.get(be16(r + 24 * i + 16 + 2 * k));
+                h = (h ^ std::uint32_t(a.x)) * 16777619u, h = (h ^ std::uint32_t(a.y)) * 16777619u, h = (h ^ std::uint32_t(a.z)) * 16777619u;
+            }
+        return h;
+    }
+#endif
+    void* take(std::size_t bytes) {
+        void* const p = pool + used;
+        used += (bytes + 15u) & ~std::size_t(15);
+        return p;
+    }
+    void empty() { used = 0, models = pieces = 0, ++era; }
+    // Null: it cannot be kept (more than there is room for).
+    const Model* get(std::uint32_t records, std::uint32_t vertices, std::int32_t count, const std::uint8_t* recs, const FastVerts& verts) {
+        std::uint32_t h = (records ^ vertices * 0x9e3779b1u ^ std::uint32_t(count) << 20) * 0x85ebca6bu >> 21;
+        for (;; h = (h + 1) & (kSlots - 1)) {
+            Model& m = slot[h];
+            if (m.era != era) break;
+            if (m.records == records && m.vertices == vertices && m.count == count) {
+#ifdef SPE_MODEL_CHECK
+                if (m.sum != sum_of(recs, verts, count)) std::fprintf(stderr, "model %08x %08x %d changed\n", records, vertices, int(count)), std::abort();
+#endif
+                return &m;
+            }
+        }
+        // The most it can take: a corner for each of its polygons', the paddings.
+        const std::size_t most = std::size_t(count) * (4 * 16 + 16 + sizeof(ModelPolygon)) + 128u * (std::size_t(count) / 15 + 1);
+        if (most > kPool / 4) return nullptr;
+        if (used + most > kPool || models >= kSlots * 3 / 4 || pieces + count / 15 + 2 > kPieces) return models_now(), empty(), get(records, vertices, count, recs, verts);
+        Model& m = slot[h];
+        m.records = records, m.vertices = vertices, m.count = count, m.era = era, m.piece = std::uint16_t(pieces), m.pieces = 0;
+        ++models;
+#ifdef SPE_MODEL_CHECK
+        m.sum = sum_of(recs, verts, count);
+#endif
+        for (std::int32_t at = count - 1; at >= 0;) {
+            static std::int32_t index[64];
+            static ModelPolygon poly[64];
+            int nv = 0, n = 0;
+            const std::int32_t first = at;
+            for (; at >= 0 && n < 60; --at, ++n) {
+                const std::uint8_t* const r = recs + 24 * at;
+                ModelPolygon& q = poly[n];
+                const int before = nv;
+                for (std::uint32_t k = 0; k < 4; ++k) {
+                    const std::int32_t i = be16(r + 16 + 2 * k);
+                    int j = 0;
+                    while (j < nv && index[j] != i) ++j;
+                    if (j == nv) index[nv++] = i;
+                    q.v[k] = std::uint8_t(j);
+                }
+                if (nv > 60) { nv = before; break; }
+                q.mode = be16(r + 12), q.word = be16(r + 14);
+            }
+            ModelPiece& c = piece[pieces++];
+            ++m.pieces;
+            auto* const corner = static_cast<float (*)[4]>(take(16u * std::size_t((nv + 3) & ~3)));
+            auto* const normal = static_cast<vec::Normal*>(take(16u * std::size_t((n + 3) & ~3)));
+            auto* const polys = static_cast<ModelPolygon*>(take(sizeof(ModelPolygon) * std::size_t(n)));
+            constexpr float k = 1.0f / 65536.0f;
+            for (int j = 0; j < ((nv + 3) & ~3); ++j) {
+                const V3 v = verts.get(index[j < nv ? j : 0]);
+                corner[j][0] = float(v.x) * k, corner[j][1] = float(v.y) * k, corner[j][2] = float(v.z) * k, corner[j][3] = 1;
+            }
+            for (int j = 0; j < ((n + 3) & ~3); ++j) {
+                const std::uint8_t* const r = recs + 24 * (first - (j < n ? j : 0));
+                normal[j] = {float(be32(r)) * k, float(be32(r + 4)) * k, float(be32(r + 8)) * k, 32 * poly[j < n ? j : 0].v[0]};
+            }
+            std::memcpy(polys, poly, sizeof(ModelPolygon) * std::size_t(n));
+            c = {corner, normal, polys, std::uint16_t(nv), std::uint16_t(n), first};
+        }
+        return &m;
+    }
+};
+Models g_models;
+vec::Work g_work;
+
+inline void model_out(gfx::Poly& p, const vec::Corner& a, const vec::Corner& b, const vec::Corner& c, const vec::Corner& e, std::uint32_t fade,
+                      std::uint16_t word, std::uint16_t mode, std::uint8_t flag) {
+    p.xy[0] = std::int16_t(a.x), p.xy[1] = std::int16_t(a.y), p.xy[2] = std::int16_t(b.x), p.xy[3] = std::int16_t(b.y);
+    p.xy[4] = std::int16_t(c.x), p.xy[5] = std::int16_t(c.y), p.xy[6] = std::int16_t(e.x), p.xy[7] = std::int16_t(e.y);
+    p.fade = fade, p.tex = poly_texture(word, flag), p.mode = std::uint8_t((mode >> 4) & 0xf);
+}
+
+// A model to be drawn: what its writer was called with. The course's walk calls a writer for each of its models, one here and
+// one there; the walk and the writer together are more code than the PSP's instruction cache holds, so the calls are only
+// noted, and all of them drawn in one go, before anything else is written or read by the same counters (models_now).
+struct ModelCall {
+    Mat m;
+    const Model* model;
+    const ClipWriter* clip;    // null for the cached writers' (what needs clipping is dropped)
+    const std::uint8_t* recs;
+    FastVerts verts;
+    std::uint32_t counter, key_table;
+    std::int32_t near, lift_at;
+    std::uint8_t flag;
+    bool right_literal, skip97, key_lift, fades;
+    std::uint8_t kind;           // 0 a cached writer's, 1 a clipping one's, 2 the cars' projector's
+    std::uint32_t add[2];        // to the greatest depth, for a key by modes 3 and 4
+};
+constexpr int kCalls = 192;
+ModelCall g_call[kCalls];
+int g_calls = 0;
+std::uint32_t g_called = 0;  // the polygons in them
+
+// The writers' keys by mode (mode_key; the cars' projector adds more in modes 3 and 4).
+inline std::uint32_t model_key(const ModelCall& w, unsigned mode, std::int32_t a, std::int32_t b, std::int32_t c, std::int32_t e) {
+    if (mode == 0) return (std::uint32_t(a) + std::uint32_t(b) + std::uint32_t(c) + std::uint32_t(e)) >> 2;
+    if (mode == 1) return std::uint32_t(std::min(std::min(a, b), std::min(c, e)));
+    if (mode > 4) unported(w.key_table + 4 * mode);
+    const std::uint32_t most = std::uint32_t(std::max(std::max(a, b), std::max(c, e)));
+    return mode == 2 ? most : most + w.add[mode - 3];
+}
+
+template <class Writer>
+std::uint32_t call_model(const Writer& w, const Model& model, const ClipWriter* clip, bool right_literal, const std::uint8_t* recs, const FastVerts& verts,
+                         std::uint8_t flag) {
+    ModelCall& c = g_call[g_calls++];
+    c.m = load_mat(matrix(w.matrix_ptr)), c.model = &model, c.clip = clip, c.recs = recs, c.verts = verts;
+    c.kind = clip ? 1 : 0, c.fades = true, c.add[0] = 0x00010000u, c.add[1] = 0x000b8000u;
+    c.counter = w.counter, c.key_table = w.key_table, c.near = G<int>(0x06063f08).get(), c.lift_at = w.key_lift ? G<int>(0x06063f54).get() : 0;
+    c.flag = flag, c.right_literal = right_literal, c.key_lift = w.key_lift, c.skip97 = w.skip_0x97 && G<short>(0x0605be36).get() != 0;
+    g_called += std::uint32_t(model.count);
+    // (The walk stops short of 1600 by the counter: it must be up to date well before.)
+    const std::uint32_t counter = G<uint>(w.counter).get();
+    if (g_calls == kCalls || counter + g_called > 1344) models_now();
+    return G<uint>(w.counter).get();
+}
+
+void run_model(const ModelCall& w) {
+    static vec::Points points[3];
+    const ClipWriter* const clip = w.clip;
+    const std::uint8_t* const recs = w.recs;
+    const FastVerts verts = w.verts;
+    const Mat& m = w.m;
+    const std::int32_t near = w.near, lift_at = w.lift_at;
+    const bool skip97 = w.skip97, right_literal = w.right_literal;
+    const std::uint8_t flag = w.flag;
+    const Model& model = *w.model;
+    vec::Points& p = points[w.kind];
+    p.set(near, clip ? 300 : 200);
+    p.set_rows(m.k);
+    const std::int32_t near_end = w.fades && g_far_limit ? g_far_limit - (31 << 16) : 0x7fffffff;
+    std::uint32_t counter = G<uint>(w.counter).get();
+    vec::Work& s = g_work;
+    for (const ModelPiece *c = &g_models.piece[model.piece], *end = c + model.pieces; c < end; ++c) {
+        vec::mesh(c->corner, c->corners, c->normal, c->polygons, s, p);
+        const ModelPolygon* q = c->poly;
+        for (int i = 0; i < c->polygons; ++i, ++q) {
+            if (!(s.front[i] > 0) && (q->mode & 8) == 0) continue;
+            const vec::Corner &a = s.corner[q->v[0]], &b = s.corner[q->v[1]], &g = s.corner[q->v[2]], &e = s.corner[q->v[3]];
+            const std::int32_t any = a.code | b.code | g.code | e.code, all = a.code & b.code & g.code & e.code;
+            if (any & (vec::kNear | vec::kRange)) {
+                if (!clip || (all & vec::kNear) || (skip97 && q->word == 0x97)) continue;
+                const std::uint8_t* const rec = recs + 24 * (c->last - i);
+                std::int32_t xy[8], d[4];
+                if (!clipped_one(*clip, m, near, verts, rec, q->mode, xy, d)) continue;
+                const std::uint32_t fade = g_far_limit ? fade_of(d) : 0;
+                if (fade == kFadeGone) continue;
+                std::uint32_t key = mode_key(w.key_table, q->mode & 7u, d);
+                if (w.key_lift && lift_at > std::int32_t(std::uint32_t(verts.get(std::int32_t(be16(rec + 20))).y) + 0x20000u)) key += 0x000a0000u;
+                fast_emit(w.counter, counter, 0, rec, q->mode, xy, flag, key, fade);
+                ++counter;
+                continue;
+            }
+            if (all) {
+                if (all & (vec::kLeft | vec::kTop | vec::kBottom)) continue;
+                if (!right_literal) continue;
+            }
+            if (right_literal && (a.code & b.code & g.code & ~e.code & vec::kRight)) continue;
+            if (skip97 && q->word == 0x97) continue;
+            std::uint32_t fade = 0;
+            if (a.z > near_end || b.z > near_end || g.z > near_end || e.z > near_end) {
+                const std::int32_t d[4] = {a.z, b.z, g.z, e.z};
+                if ((fade = fade_of(d)) == kFadeGone) continue;
+            }
+            std::uint32_t key = model_key(w, q->mode & 7u, a.z, b.z, g.z, e.z);
+            if (w.key_lift) {
+                const std::int32_t y = clip ? verts.get(std::int32_t(be16(recs + 24 * (c->last - i) + 20))).y : std::int32_t(a.cam[1] * 65536.0f);
+                if (lift_at > std::int32_t(std::uint32_t(y) + 0x20000u)) key += 0x000a0000u;
+            }
+            model_out(*poly_slot(counter), a, b, g, e, fade, q->word, q->mode, flag);
+            poly_key(counter, key);
+            ++counter;
+        }
+    }
+    G<uint>(w.counter) = counter;
+}
+const Model* model_of(std::uint32_t records, std::uint32_t vertices, std::int32_t count, const std::uint8_t* recs, const FastVerts& verts) {
+    return g_direct && g_keep_models ? g_models.get(records, vertices, count, recs, verts) : nullptr;
 }
 // Records and vertices in plain memory, aligned, with no widescreen or modern capture: the fast walks apply.
 bool fast_ok(std::uint32_t records, std::uint32_t vertices, std::int32_t count, bool shorts, const std::uint8_t*& r,
@@ -594,8 +872,13 @@ std::uint32_t run_cached(const CachedWriter& w, std::uint32_t records, std::uint
 #if SPE_GAME_FAST_WH
     const std::uint8_t* fr;
     FastVerts fv;
-    if (fast_ok(records, vertices, count, w.short_vertices, fr, fv))
-        return vec::ready() ? run_cached_vec(w, fr, fv, flag, count) : run_cached_fast(w, fr, fv, flag, count);
+    if (fast_ok(records, vertices, count, w.short_vertices, fr, fv)) {
+        if (!vec::ready()) return run_cached_fast(w, fr, fv, flag, count);
+        if (const Model* const m = model_of(records, vertices, count, fr, fv)) return call_model(w, *m, nullptr, w.right_clip_literal, fr, fv, flag);
+        models_now();
+        return run_cached_vec(w, fr, fv, flag, count);
+    }
+    models_now();
 #endif
     for (std::uint32_t i = 0; i < 64; ++i) G<int>(w.cache + 16 * i) = -1;
     const std::int32_t near = G<int>(0x06063f08).get();
@@ -636,8 +919,13 @@ std::uint32_t run_clipped(const ClipWriter& w, std::uint32_t records, std::uint3
 #if SPE_GAME_FAST_WH
     const std::uint8_t* fr;
     FastVerts fv;
-    if (fast_ok(records, vertices, count, w.short_vertices, fr, fv))
-        return vec::ready() ? run_clipped_vec(w, fr, fv, flag, count) : run_clipped_fast(w, fr, fv, flag, count);
+    if (fast_ok(records, vertices, count, w.short_vertices, fr, fv)) {
+        if (!vec::ready()) return run_clipped_fast(w, fr, fv, flag, count);
+        if (const Model* const m = model_of(records, vertices, count, fr, fv)) return call_model(w, *m, &w, false, fr, fv, flag);
+        models_now();
+        return run_clipped_vec(w, fr, fv, flag, count);
+    }
+    models_now();
 #endif
     const std::int32_t near = G<int>(0x06063f08).get();
     const Mat m = load_mat(matrix(w.matrix_ptr));
@@ -667,6 +955,42 @@ std::uint32_t run_clipped(const ClipWriter& w, std::uint32_t records, std::uint3
         }
     } while (--left != 0);
     return G<uint>(w.counter).get();
+}
+
+void models_now() {
+#if SPE_GAME_FAST_WH
+    const int n = g_calls;
+    g_calls = 0, g_called = 0;
+    for (int i = 0; i < n; ++i) run_model(g_call[i]);
+#endif
+}
+bool call_car(const Side& s, std::uint32_t counter, std::uint32_t key_table, std::uint32_t records, int count, std::uint8_t flag) {
+#if SPE_GAME_FAST_WH
+    if (wide::modern() || wide::margin() != 0) return false;
+    const std::uint8_t* const recs = plain(records, 24u * std::uint32_t(count));
+    const FastVerts verts{plain(s.in, 12u * std::uint32_t(s.count)), false};
+    if (!recs || !verts.base) return false;
+    const Model* const model = g_models.get(records, s.in, count, recs, verts);
+    if (!model) return false;
+    ModelCall& c = g_call[g_calls++];
+    c.m = load_mat(s.matrix), c.model = model, c.clip = nullptr, c.recs = recs, c.verts = verts;
+    c.counter = counter, c.key_table = key_table, c.near = 0, c.lift_at = 0, c.flag = flag;
+    c.right_literal = true, c.skip97 = c.key_lift = c.fades = false;
+    c.kind = 2, c.add[0] = 0x00200000u, c.add[1] = 0x00400000u;
+    g_called += std::uint32_t(count);
+    const_cast<Side&>(s).count = 0;
+    if (g_calls == kCalls) models_now();
+    return true;
+#else
+    (void)s, (void)counter, (void)key_table, (void)records, (void)count, (void)flag;
+    return false;
+#endif
+}
+void forget_models() {
+#if SPE_GAME_FAST_WH
+    g_calls = 0, g_called = 0;
+    g_models.empty();
+#endif
 }
 
 }  // namespace poly

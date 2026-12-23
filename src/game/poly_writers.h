@@ -13,6 +13,7 @@
 #include <cstring>
 
 #include "game/port.h"
+#include "gfx/poly_list.h"
 
 namespace spe::game::poly {
 
@@ -40,6 +41,26 @@ inline std::uint32_t fade_of(const std::int32_t (&d)[4]) {
 }
 inline void fade_slot(std::uint32_t slot, std::uint32_t f) {
     if (f && slot < 2048) g_fade[slot] = f, g_fade_used = true;
+}
+
+// The PSP's: the writers' records go to the renderer as they are (gfx/poly_list.h), by the same counters and slots as the
+// game's own (0x0608ac20: the master's from 0, the slave's from 600), and 0x060078dc sorts them there. Set by the host,
+// between pictures.
+inline bool g_direct = false;
+inline bool g_keep_models = true;  // (with it: the course's models kept ready for the vector unit, code_0602a.cpp)
+void models_now();                 // those whose drawing is only noted yet: before the counters or the list are used
+void forget_models();              // a scene starts: other data may stand where theirs did
+inline constexpr std::uint32_t kPolySlots = 1664;  // (the writers stop short of 1600)
+inline gfx::Poly g_poly_store[2][kPolySlots];      // the picture being written, and the one on show
+inline gfx::Poly* g_poly = g_poly_store[0];
+inline std::uint16_t g_poly_key[kPolySlots];  // the picture's sort keys (0x0606a4f8)
+inline gfx::Poly* poly_slot(std::uint32_t counter) { return &g_poly[counter < kPolySlots ? counter : kPolySlots - 1]; }
+inline void poly_key(std::uint32_t counter, std::uint32_t key) {
+    if (counter < kPolySlots) g_poly_key[counter] = std::uint16_t((0u - key) >> 12);
+}
+// `word`: the record's +14 word (9: a plain polygon); `flag`: the writer's flag byte.
+inline std::uint16_t poly_texture(std::uint16_t word, std::uint8_t flag) {
+    return word == 9 ? gfx::kFlat : std::uint16_t(std::int32_t(std::int16_t(word)) + (std::int32_t(flag) << 6));
 }
 
 // Plain memory by host pointer, big-endian longwords and halfwords in place.
@@ -105,10 +126,16 @@ struct ClipWriter {
 struct Side {
     static constexpr int kMax = 508;
     int n = 0;
+    std::uint32_t matrix = 0, in = 0;  // not transformed yet: what with, which, how many (its projector most often
+    int count = 0;                     // draws them from a kept model: call_car); count 0: nothing waits
     alignas(16) std::int32_t cam[kMax + 4][4];
     alignas(16) std::int32_t scr[kMax + 4][4];
 };
 extern Side g_side[2];
+// The corners that wait, transformed after all.
+void side_now(Side& s);
+// The projector's call (0x06031df4, 0x06031a28) as a kept model's, noted for models_now. False: it cannot be.
+bool call_car(const Side& s, std::uint32_t counter, std::uint32_t key_table, std::uint32_t records, int count, std::uint8_t flag);
 inline Side* side_of(std::uint32_t out) {
     return out == 0x060961a8 ? &g_side[0] : out == 0x06094fa8 ? &g_side[1] : nullptr;
 }

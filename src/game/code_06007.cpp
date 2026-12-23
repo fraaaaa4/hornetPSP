@@ -120,6 +120,64 @@ void f_06007790(Ptr<ushort> rec, short shift, int base) {
     register_entry(rec[0], rec[1], ushort(rec[2] + shift * 4), G<uint>(rec.addr + 8) + std::uint32_t(base));
 }
 
+namespace {
+
+// ---- The polygons without the VDP1's commands (poly::g_direct, gfx/poly_list.h)
+// What the command of texture `tex` would say (0x060280f8): by the game's tables, as they are when it is drawn.
+gfx::PolyTexture direct_texture(std::uint16_t tex) {
+#if SPE_GAME_FAST_WH
+    const std::uint8_t* const wh = sat::g_wh_base;
+    const std::uint32_t entry = poly::be16(wh + ((0x060684ec + std::uint32_t(tex) * 2) & 0xfffffu));
+    const std::uint8_t* const e = wh + ((0x06063f64 + entry * 8) & 0xfffffu);
+    return {poly::be16(e + 2), poly::be16(e + 4), std::uint16_t(G<uint>(0x06059ffc).get() + poly::be16(e + 6))};
+#else
+    (void)tex;
+    return {};
+#endif
+}
+// The picture's list, sorted as 0x0602c494 does (stable, by the key's bits 0-14): the master's records, then the slave's.
+void sort_direct(std::uint32_t master, std::uint32_t slave) {
+    static std::uint16_t order[2][2 * poly::kPolySlots], first[2 * poly::kPolySlots], slot[2 * poly::kPolySlots];
+    static int turn = 0;
+    turn ^= 1;
+    const gfx::Poly* const p = poly::g_poly;
+    const std::uint16_t* const key = poly::g_poly_key;
+    std::uint16_t* const out = order[turn];
+    std::uint16_t at[2][256] = {};
+    std::uint32_t n = 0;
+    master = std::min(master, poly::kPolySlots), slave = std::min(slave, poly::kPolySlots - 600);
+    const auto take = [&](std::uint32_t s) {
+        const std::uint32_t k = key[s];
+        slot[n++] = std::uint16_t(s), ++at[0][k & 255u], ++at[1][k >> 8 & 127u];
+    };
+    for (std::uint32_t i = 0; i < master; ++i) take(i);
+    for (std::uint32_t i = 0; i < slave; ++i) take(600 + i);
+    std::uint16_t s0 = 0, s1 = 0;
+    for (std::uint32_t k = 0; k < 256; ++k) {
+        const std::uint16_t c0 = at[0][k], c1 = at[1][k];
+        at[0][k] = s0, at[1][k] = s1, s0 = std::uint16_t(s0 + c0), s1 = std::uint16_t(s1 + c1);
+    }
+    for (std::uint32_t k = 0; k < n; ++k) first[at[0][key[slot[k]] & 255u]++] = slot[k];
+    for (std::uint32_t k = 0; k < n; ++k) out[at[1][key[first[k]] >> 8 & 127u]++] = first[k];
+    gfx::PolyList& l = gfx::g_poly_list;
+    l.at = p, l.order = out, l.n = int(n), ++l.mark, l.texture = direct_texture;
+    for (std::uint32_t i = 0; i < 2; ++i) l.pmod[i] = G<ushort>(0x06028174 + 2 * i).get();
+    for (std::uint32_t i = 0; i < 4; ++i) l.flip[i] = std::uint16_t(G<ushort>(0x06028178 + 4 * i + 2).get() >> 4 & 3);
+    poly::g_poly = p == poly::g_poly_store[0] ? poly::g_poly_store[1] : poly::g_poly_store[0];
+}
+// The command that stands for them: one the VDP1 skips.
+void mark_direct() {
+    const std::uint32_t cmd = G<uint>(0x060785fc).get();
+    for (std::uint32_t i = 0; i < 0x20; i += 4) G<uint>(cmd + i) = 0;
+    G<ushort>(cmd) = 0x4000;
+    G<uint>(cmd + 8) = gfx::kMark, G<uint>(cmd + 12) = gfx::g_poly_list.mark;
+    G<uint>(0x060785fc) = cmd + 0x20;
+    G<uint>(0x0605a008) = G<uint>(0x0605a008).get() + 1;
+}
+void after_polygons();
+
+}  // namespace
+
 // 0x060078dc: the end of the frame's drawing. The slave's polygon records (from index 600: 0x0608e460 and its sort keys
 // 0x0606a9a8; the slave's count is 0x060620d4 - 600) are appended to the master's (0x0608ac20 and the keys 0x0606a4f8,
 // count 0x060620d0) when the master's count is below 600 (unsigned; the copies move at least one word / halfword even
@@ -130,18 +188,21 @@ void f_06007790(Ptr<ushort> rec, short shift, int base) {
 // table. 0x0605b6d8 gets 0x20000004 (and 0x08000000 when 0x0607eae0 is 0); 0x06026ce0 resets the master's matrix
 // stack; the counts are cleared, the slave's count set to 600 again, and 0x06059f44 moves to 0x0606bdf8.
 void f_060078dc() {
+    poly::models_now();
     const std::uint32_t master_count = G<uint>(0x060620d0).get();  // (the widescreen capture's, wide::seal)
     poly::g_fade_master = master_count;
     prof::Mark build(prof::kBuild);
     G<uint>(0x060620d4) = G<uint>(0x060620d4).get() - 600;
-    if (G<uint>(0x060620d0).get() < 600) {
+    const bool direct = poly::g_direct;
+    if (direct) sort_direct(master_count, G<uint>(0x060620d4).get());
+    else if (G<uint>(0x060620d0).get() < 600) {
         const std::uint32_t d0 = G<uint>(0x060620d0).get(), d4 = G<uint>(0x060620d4).get();
         f_06027630(int(0x0608ac20 + std::uint32_t(std::uint16_t((d0 & 0xffff) * 0x18))), 0x0608e460, int(d4 * 0x18));
         f_0602761e(int(0x0606a4f8 + d0 * 2), 0x0606a9a8, int(d4 * 2));
     }
     G<uint>(0x060620d0) = G<uint>(0x060620d0).get() + G<uint>(0x060620d4).get();
     G<uint>(0x060620d4) = 600;
-    f_0602c494(G<uint>(0x060620d0).get(), P<ushort>(0x0606a4f8));
+    if (!direct) f_0602c494(G<uint>(0x060620d0).get(), P<ushort>(0x0606a4f8));
     f_0602766c(G<uint>(0x06063f5c).get(),
                0x0605a018 + std::uint32_t(std::int32_t(G<short>(0x0605a016).get()) * 0x20), 0x20);
     G<uint>(0x060785fc) = 0x0606bdfc;
@@ -220,6 +281,7 @@ void f_06007a50() {
 void f_06007bcc() {
     G<uint>(0x06078620) = 0;
     G<uint>(0x0607861c) = (G<ushort>(0x06063da0).get() & 8) != 0 ? 1u : 0u;
+    if (poly::g_direct) return mark_direct(), after_polygons();
     std::uint32_t first = G<uint>(0x06078620).get();
 #if SPE_GAME_FAST_WH
     // The loop below with 0x060280f8 and 0x060281b8 in it, the big-endian words copied as they lie.
@@ -278,6 +340,11 @@ void f_06007bcc() {
         G<uint>(0x060785fc) = G<uint>(0x060785fc).get() + 0x20;
     }
     G<uint>(0x0605a008) = G<uint>(0x0605a008).get() + G<uint>(0x060620d0).get();
+    after_polygons();
+}
+
+namespace {
+void after_polygons() {
     if ((G<uint>(0x0607ebc4).get() & 0x20228000) != 0) {
         f_060333d8(0, 0, 0, 0);
         f_06007a50();
@@ -285,6 +352,7 @@ void f_06007bcc() {
     f_06011dc0();
     f_060171ac();
 }
+}  // namespace
 
 // 0x06007e08 (r4 = four projected points, x and y longwords, r5 = their four range flags): the screen clipper of a
 // polygon with one point out of range. Each point is marked inside when x is within -167..167 and y within -126..80;
