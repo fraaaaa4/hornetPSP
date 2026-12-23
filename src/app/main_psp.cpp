@@ -17,7 +17,7 @@
 #include "app/far_control.h"
 #include "app/game_dir_psp.h"
 #include "app/pad_map.h"
-#include "app/smooth_time.h"
+#include "app/pace.h"
 #include "cd/chd_disc.h"
 #include "snd/driver.h"
 #include <span>
@@ -96,7 +96,7 @@ std::uint16_t g_skip_erase = 0;
 // instead.
 float g_spare_us = 0;
 float g_far = 144;  // the far course's limit in units (a course cell is 32; the game's own window ends at 128 to 192)
-constexpr float kFarMin = 144, kFarMax = 224, kFarMax20 = 320;  // (at 20 Hz a picture has three fields' time)
+constexpr float kFarMin = 144, kFarMax = 224, kFarMax20 = 320, kFarMax60 = 200;  // (at 20 Hz a picture has three fields' time)
 constexpr bool kSndEffects = false;
 // true: no sound effects at all, only the disc's music. Saves 5 to 9 ms a field; for measuring.
 constexpr bool kSndMusicOnly = false;
@@ -138,15 +138,15 @@ bool psp_want_draw() {
     g_pass_skips = 0;
     return g_pass_drew = true;
 }
-// 30 pictures a second: the game asks before it draws the race that way (game/smooth.h, smooth_time.h).
-hornet::SmoothTime g_smooth;
+// 30 pictures a second: the game asks before it draws the race that way (game/smooth.h, pace.h).
+hornet::Pace g_pace;
 std::uint64_t g_picture_t0 = 0, g_picture_us = 0;  // the drawing pass that runs; its time, for the list it makes
 float late_us() {
     const std::uint64_t now = sceKernelGetSystemTimeWide();
     return g_deadline_us && now > g_deadline_us ? float(now - g_deadline_us) : 0.0f;
 }
-bool psp_smooth_time(spe::game::smooth::Ask what) {
-    return what == spe::game::smooth::kPair ? g_smooth.pair(late_us()) : g_smooth.extra(late_us());
+int psp_smooth_time(int fps, int picture) {
+    return picture == 0 ? g_pace.choose(fps, late_us()) : int(g_pace.more(fps, late_us()));
 }
 void psp_picture_begin() { g_picture_t0 = sceKernelGetSystemTimeWide(); }
 void psp_draw_done() {
@@ -194,8 +194,7 @@ void prof_text(int scene) {
     t0 = now, fields = 0, g_shown = 0;
     for (auto& u : g_part_us) u = 0;
 }
-void prof_overlay(std::uint32_t fb) {
-    spe::prof::Mark mark(spe::prof::kText);
+void prof_overlay(std::uint32_t fb) {  // (on the thread that shows the pictures)
     pspDebugScreenSetBase(reinterpret_cast<u32*>(0x44000000u + fb));
     for (int i = 0; i < 5; ++i) pspDebugScreenSetXY(0, i), pspDebugScreenPuts(g_text[i]);
 }
@@ -306,22 +305,25 @@ void save_records() {
     if (!spe::game::bup_save_internal(image) || !hornet::psp::write_file_safe(g_save_path, image))
         g_save_wait = 600;  // later again
 }
-// The player's choices in the pause: 20 or 30 pictures a second, the pedals on Cross and Square or on L and R
+// The player's choices in the pause: 20, 30 or 60 pictures a second, the pedals on Cross and Square or on L and R
 // (hornet.cfg).
 std::string g_choice_path;
 void save_choice() {
     if (FILE* f = std::fopen(g_choice_path.c_str(), "w"))
-        std::fprintf(f, "fps=%d\npedals=%d\n", spe::game::smooth::g_wanted ? 30 : 20, g_pad.pedals ? 1 : 0),
+        std::fprintf(f, "pictures=%d\npedals=%d\n", spe::game::smooth::g_fps, g_pad.pedals ? 1 : 0),
             std::fclose(f);
 }
 void load_choice(const std::string& dir) {
     g_choice_path = dir + "hornet.cfg";
-    int fps = 30, pedals = 0;
+    int fps = 60, pedals = 0;
     if (FILE* f = std::fopen(g_choice_path.c_str(), "r")) {
-        if (std::fscanf(f, "fps=%d pedals=%d", &fps, &pedals) < 1) fps = 30;
+        char key[16] = {};
+        if (std::fscanf(f, "%15[a-z]=%d pedals=%d", key, &fps, &pedals) < 2) fps = 60;
+        if (!std::strcmp(key, "fps") && fps == 30) fps = 60;  // (an earlier version's file, whose most was 30)
         std::fclose(f);
     }
-    spe::game::smooth::g_wanted = fps != 20;
+    spe::game::smooth::g_fps = fps == 20 || fps == 30 ? fps : 60;
+    g_pace.reset(spe::game::smooth::g_fps == 60);
     if (pedals == 1) g_pad.pedals = true;  // (L held at the start turns them on too)
 }
 void load_records(const std::string& dir) {
@@ -589,12 +591,18 @@ int main(int argc, char* argv[]) {
         const std::uint16_t sat_pad = g_pad.field(pad.buttons, pad.analog_x, mm.mem.r32(0x0605ad10));
         if (g_pad.switch_rate) {
             g_pad.switch_rate = false;
-            spe::game::smooth::g_wanted = !spe::game::smooth::g_wanted;
-            g_smooth = {};
+            int& fps = spe::game::smooth::g_fps;
+            fps = fps == 60 ? 20 : fps == 20 ? 30 : 60;
+            g_pace.reset(fps == 60);
             save_choice();
         }
         if (g_pad.switch_pedals) g_pad.switch_pedals = false, save_choice();
         if (g_pad.switch_numbers) g_pad.switch_numbers = false, numbers(!g_numbers);
+        if (spe::game::g_pick_pedals >= 0) {  // the options' key assign page
+            const bool pick = spe::game::g_pick_pedals == 1;
+            spe::game::g_pick_pedals = -1;
+            if (pick != g_pad.pedals) g_pad.pedals = pick, save_choice();
+        }
         spe::game::g_shoulder_pedals = g_pad.pedals;
         if (g_pad.leave_race) g_pad.leave_race = false, spe::game::g_leave_race = true;
         mm.analog[0].on = false;
@@ -639,7 +647,7 @@ int main(int argc, char* argv[]) {
             ++g_pr.pictures, ++g_shown;
             g_render_us = sceKernelGetSystemTimeWide() - t0;
             if (g_picture_us)
-                g_smooth.picture(float(g_picture_us + g_render_us) + 1500.0f),
+                g_pace.picture(float(g_picture_us + g_render_us) + 800.0f),
                     g_picture_us = 0;    // (+ its list's sorting)
             mm.display_pending = false;  // the next VRAM/CRAM latch waits for the next VDP1 frame change
             g_rend_us += sceKernelGetSystemTimeWide() - t0;
@@ -673,10 +681,15 @@ int main(int argc, char* argv[]) {
                 if (mm.mem.r32(0x0605ad10) == 0x11 && car >= 0x06078000 && car < 0x060a0000)
                     spin = mm.mem.r32(car + 0x1bc) != 0 || mm.mem.r16(car + 0x250) != 0 ||
                            mm.mem.r16(car + 0x150) != 0 || mm.mem.r32(car + 0xb8) != 0;
+                static std::uint64_t snd_was = 0;
+                const float snd_us = spe::sat::g_psp_snd_us >= snd_was ? float(spe::sat::g_psp_snd_us - snd_was) : 0.0f;
+                snd_was = spe::sat::g_psp_snd_us;
                 g_far = control.field(
                     float(g_last_sleep_us), g_spare_us, g_half || out != 0, std::int32_t(mm.mem.r32(0x06063ef0)), spin,
-                    kFarMin, mm.rate.tick == 60 ? kFarMax : kFarMax20, spe::game::smooth::g_wanted && !g_smooth.on);
-                g_smooth.field(float(g_last_sleep_us));
+                    kFarMin, mm.rate.tick == 60 ? kFarMax : spe::game::smooth::g_fps == 60 ? kFarMax60 : kFarMax20,
+                    spe::game::smooth::behind());
+                g_pace.field(float(g_last_sleep_us),
+                             float(sceKernelGetSystemTimeWide() - t_start - g_last_sleep_us - g_render_us) + snd_us);
             }
             spe::game::poly::g_far_limit = std::int32_t(g_far * 65536.0f);
         }
